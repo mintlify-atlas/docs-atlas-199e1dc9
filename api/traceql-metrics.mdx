@@ -1,0 +1,256 @@
+---
+title: "TraceQL metrics API"
+description: "Generate Prometheus-compatible time-series metrics from TraceQL queries using the Tempo metrics API."
+---
+
+# TraceQL metrics API
+
+The TraceQL metrics API generates Prometheus-compatible time-series from TraceQL metrics queries. Metrics queries use functions like `rate()`, `count_over_time()`, `min_over_time()`, `max_over_time()`, and `quantile_over_time()` to aggregate span data into time-series.
+
+The API is available on the query-frontend service in microservices mode, or the Tempo endpoint in monolithic mode.
+
+For more information on writing TraceQL metrics queries, refer to the [TraceQL metrics documentation](https://grafana.com/docs/tempo/latest/metrics-from-traces/metrics-queries/).
+
+<Note>
+  API parameters must be URL-encoded when used in a real request. The examples on this page show unencoded values for readability.
+</Note>
+
+## GET /api/metrics/query_range
+
+Returns a time-series for a TraceQL metrics query over a specified time range. This is the primary endpoint for generating charts and dashboards from trace data.
+
+```
+GET /api/metrics/query_range?q=<query>&start=<start>&end=<end>&step=<step>
+```
+
+### Parameters
+
+<ParamField query="q" type="string" required>
+  The TraceQL metrics query to process. Must use a metrics function such as `rate()`, `count_over_time()`, `min_over_time()`, `max_over_time()`, or `quantile_over_time()`.
+
+  Examples:
+  - `{ resource.service.name="myservice" } | rate()`
+  - `{ status=error } | count_over_time()`
+  - `{ } | quantile_over_time(duration, 0.95)`
+</ParamField>
+
+<ParamField query="start" type="string">
+  Start of the time range. Accepts Unix epoch seconds, Unix epoch nanoseconds, or an RFC3339 string (for example, `2024-01-15T10:00:00Z`). Used with `end`. If omitted, defaults to `since` ago from now.
+</ParamField>
+
+<ParamField query="end" type="string">
+  End of the time range. Accepts Unix epoch seconds, Unix epoch nanoseconds, or an RFC3339 string. Used with `start`.
+</ParamField>
+
+<ParamField query="since" type="string">
+  Relative time range from now. Use instead of `start`/`end`. For example, `since=15m` queries the last 15 minutes. Default is `1h`.
+</ParamField>
+
+<ParamField query="step" type="string">
+  Granularity of the returned time-series — the interval between data points. For example, `step=15s` returns one data point every 15 seconds. If not specified, Tempo automatically selects a step based on the time range.
+</ParamField>
+
+<ParamField query="exemplars" type="integer">
+  Maximum number of exemplars to return per series. Exemplars link specific high-cardinality trace data to metric data points. Capped at the server-side `max_exemplars` limit.
+</ParamField>
+
+### Response
+
+Returns a Prometheus-compatible time-series JSON response.
+
+<ResponseField name="series" type="array">
+  Array of time-series, one per unique label combination.
+
+  <Expandable title="properties">
+    <ResponseField name="labels" type="array">
+      Array of key-value label pairs identifying this series. Each label has a `key` and a `value` object with `type` and `value` fields.
+    </ResponseField>
+    <ResponseField name="samples" type="array">
+      Array of `[timestamp_ms, value]` data points sorted oldest first.
+    </ResponseField>
+    <ResponseField name="exemplars" type="array">
+      Optional array of exemplars. Each exemplar contains `labels`, `value`, and `timestamp_ms`.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="metrics" type="object">
+  Query execution statistics.
+
+  <Expandable title="properties">
+    <ResponseField name="inspectedTraces" type="integer">
+      Number of traces inspected.
+    </ResponseField>
+    <ResponseField name="inspectedBytes" type="integer">
+      Bytes read from storage.
+    </ResponseField>
+    <ResponseField name="totalBlocks" type="integer">
+      Total number of blocks considered.
+    </ResponseField>
+    <ResponseField name="completedJobs" type="integer">
+      Number of completed query shards.
+    </ResponseField>
+    <ResponseField name="totalJobs" type="integer">
+      Total number of query shards.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+### Examples
+
+<Tabs>
+  <Tab title="Rate of spans by service">
+    Compute the rate of spans for `myservice` over the last 3 hours at 1-minute intervals:
+
+    ```bash
+    curl -G -s http://localhost:3200/api/metrics/query_range \
+      --data-urlencode 'q={ resource.service.name="myservice" } | rate()' \
+      --data-urlencode 'since=3h' \
+      --data-urlencode 'step=1m' | jq
+    ```
+
+    With exemplars enabled:
+
+    ```bash
+    curl -G -s http://localhost:3200/api/metrics/query_range \
+      --data-urlencode 'q={ resource.service.name="myservice" } | min_over_time() with(exemplars=true)' \
+      --data-urlencode 'since=3h' \
+      --data-urlencode 'step=1m' \
+      --data-urlencode 'exemplars=100' | jq
+    ```
+  </Tab>
+  <Tab title="Error rate">
+    Compute the rate of error spans across all services over the last hour:
+
+    ```bash
+    curl -G -s http://localhost:3200/api/metrics/query_range \
+      --data-urlencode 'q={ status=error } | rate() by(resource.service.name)' \
+      --data-urlencode 'since=1h' \
+      --data-urlencode 'step=30s' | jq
+    ```
+  </Tab>
+  <Tab title="Latency percentile">
+    Compute the 95th percentile span duration by service over the last 30 minutes:
+
+    ```bash
+    curl -G -s http://localhost:3200/api/metrics/query_range \
+      --data-urlencode 'q={ } | quantile_over_time(duration, 0.95) by(resource.service.name)' \
+      --data-urlencode 'since=30m' \
+      --data-urlencode 'step=15s' | jq
+    ```
+  </Tab>
+</Tabs>
+
+Example response:
+
+```json
+{
+  "series": [
+    {
+      "labels": [
+        {
+          "key": "resource.service.name",
+          "value": { "type": "string", "value": "shop-backend" }
+        }
+      ],
+      "samples": [
+        { "timestamp_ms": 1684778100000, "value": 3.5 },
+        { "timestamp_ms": 1684778160000, "value": 4.1 },
+        { "timestamp_ms": 1684778220000, "value": 3.8 }
+      ]
+    }
+  ],
+  "metrics": {
+    "inspectedTraces": 12500,
+    "inspectedBytes": 8432100,
+    "totalBlocks": 6,
+    "completedJobs": 6,
+    "totalJobs": 6
+  }
+}
+```
+
+## GET /api/metrics/query
+
+The instant version of the metrics API. Instead of returning a full time-series, it returns a single computed value for the query over the specified time range. Use this when you need a total sum or a single aggregated value, not per-interval granularity.
+
+```
+GET /api/metrics/query?q=<query>&start=<start>&end=<end>&since=<since>
+```
+
+### Parameters
+
+<ParamField query="q" type="string" required>
+  The TraceQL metrics query to process.
+</ParamField>
+
+<ParamField query="start" type="string">
+  Start of the time range. Accepts Unix epoch seconds, Unix epoch nanoseconds, or RFC3339 format.
+</ParamField>
+
+<ParamField query="end" type="string">
+  End of the time range. Accepts Unix epoch seconds, Unix epoch nanoseconds, or RFC3339 format.
+</ParamField>
+
+<ParamField query="since" type="string">
+  Relative time range from now. For example, `since=15m`. Default is `1h`. Use instead of `start`/`end`.
+</ParamField>
+
+<Note>
+  The instant query endpoint does not accept a `step` parameter. It computes a single value over the entire time range.
+</Note>
+
+### Examples
+
+Compute the total number of error spans per service over the last hour:
+
+```bash
+curl -G -s http://localhost:3200/api/metrics/query \
+  --data-urlencode 'q={ status=error } | count_over_time() by(resource.service.name)' | jq
+```
+
+Compute the total span count for a service over a specific time range:
+
+```bash
+curl -G -s http://localhost:3200/api/metrics/query \
+  --data-urlencode 'q={ resource.service.name="checkout" } | count_over_time()' \
+  --data-urlencode 'start=2024-01-15T09:00:00Z' \
+  --data-urlencode 'end=2024-01-15T10:00:00Z' | jq
+```
+
+## Range vs instant queries
+
+| Feature | `query_range` | `query` |
+|---|---|---|
+| Returns | Full time-series | Single value per series |
+| `step` parameter | Yes — controls interval | No |
+| Use case | Charts, dashboards, trend analysis | Totals, thresholds, single-value panels |
+
+## gRPC streaming API
+
+The query-frontend exposes a gRPC streaming interface for metrics queries. This is defined in [`tempo.proto`](https://github.com/grafana/tempo/blob/main/pkg/tempopb/tempo.proto) as part of the `StreamingQuerier` service:
+
+```protobuf
+service StreamingQuerier {
+  rpc MetricsQueryRange(QueryRangeRequest) returns (stream QueryRangeResponse) {}
+  rpc MetricsQueryInstant(QueryInstantRequest) returns (stream QueryInstantResponse) {}
+}
+```
+
+The `QueryRangeRequest` message fields map directly to the HTTP API parameters:
+
+```protobuf
+message QueryRangeRequest {
+  string query = 1;   // TraceQL metrics query
+  uint64 start = 2;   // start time in nanoseconds
+  uint64 end = 3;     // end time in nanoseconds
+  uint64 step = 4;    // step in nanoseconds (range only)
+  uint32 exemplars = 16; // max exemplars
+}
+```
+
+To enable the gRPC streaming service over the HTTP port (required for Grafana), add to your Tempo configuration:
+
+```yaml
+stream_over_http_enabled: true
+```

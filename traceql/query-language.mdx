@@ -1,0 +1,425 @@
+---
+title: TraceQL query language
+description: Complete reference for TraceQL, the pipeline-style query language for selecting and filtering traces in Grafana Tempo.
+keywords: [traceql, query language, traces, spans, tempo]
+---
+
+# TraceQL query language
+
+TraceQL is a query language designed for selecting traces in Grafana Tempo. It uses a pipeline-style syntax inspired by PromQL and LogQL, where expressions are chained together to progressively filter and transform trace data.
+
+Traces contain a wealth of observability information — causal relationships, timing, service topology, and arbitrary key-value metadata at every level. TraceQL lets you query all of it with precision.
+
+<CardGroup cols={2}>
+  <Card title="Span selectors" icon="brackets-curly">
+    Use `{ }` to select spans matching conditions. Every query starts here.
+  </Card>
+  <Card title="Pipeline operators" icon="pipe">
+    Chain `|` operators to aggregate, group, and transform matched spans.
+  </Card>
+  <Card title="Structural operators" icon="sitemap">
+    Use `>>`, `>`, `~` to query parent-child and sibling relationships between spans.
+  </Card>
+  <Card title="Metrics functions" icon="chart-line">
+    Apply `rate()`, `count_over_time()`, and more to generate time-series from traces.
+  </Card>
+</CardGroup>
+
+## Trace structure
+
+A **trace** represents the end-to-end journey of a single request through your system. It has a tree structure with a root, branches, and leaves.
+
+- **Trace** — the top-level container. Identified by a trace ID.
+- **Span** — a single unit of work within a trace. Spans have a start time, duration, status, and name.
+- **Span set** — the set of spans returned by a TraceQL query for a given trace.
+- **Resource** — metadata about the process or service that produced a span (e.g., `service.name`, `k8s.pod.name`).
+- **Attributes** — custom key-value pairs attached to a span or resource by instrumentation code.
+
+Every query in TraceQL is evaluated once per trace. If the pipeline produces a non-empty span set for a given trace, that trace is included in the results.
+
+## Syntax basics
+
+### Span selectors
+
+Curly brackets `{ }` select a set of spans from available traces. An empty selector matches every span:
+
+```traceql
+{ }
+```
+
+Add conditions inside the braces to filter spans:
+
+```traceql
+{ span.http.status_code = 200 }
+```
+
+All conditions inside a single `{ }` block must be true on the **same span**. This is a key semantic: conditions are evaluated per-span, not per-trace.
+
+### Attribute types and value literals
+
+TraceQL supports several literal types:
+
+| Type | Examples |
+|---|---|
+| String | `"GET"`, `"frontend"` |
+| Integer | `200`, `-1`, `0` |
+| Float | `1.5`, `0.99` |
+| Duration | `100ms`, `5s`, `2m`, `1h` |
+| Boolean | `true`, `false` |
+| Status enum | `ok`, `error`, `unset` |
+| Kind enum | `server`, `client`, `producer`, `consumer`, `internal`, `unspecified` |
+| Nil | `nil` |
+
+Duration units: `ns`, `us`, `ms`, `s`, `m`, `h`.
+
+Special integer constants: `minInt` (`-9223372036854775808`) and `maxInt` (`9223372036854775807`).
+
+### Attribute scopes
+
+Attributes are always prefixed with a scope. The scope determines where Tempo looks for the attribute and provides significant performance benefits by limiting the columns scanned.
+
+| Scope | Prefix | Example |
+|---|---|---|
+| Span attributes | `span.` | `span.http.method` |
+| Resource attributes | `resource.` | `resource.service.name` |
+| Event attributes | `event.` | `event.exception.message` |
+| Link attributes | `link.` | `link.traceID` |
+| Instrumentation scope | `instrumentation.` | `instrumentation.name` |
+| Unscoped (span + resource) | `.` | `.http.status_code` |
+
+<Warning>
+Unscoped attributes (`.foo`) force Tempo to search both span and resource columns, which is slower. Always prefer `span.` or `resource.` when you know where the attribute lives.
+</Warning>
+
+### Intrinsic fields
+
+Intrinsic fields are fundamental properties built into spans and traces. They use a colon separator (`span:duration`) instead of a dot.
+
+| Field | Type | Description | Example |
+|---|---|---|---|
+| `span:status` | status enum | Span status: `error`, `ok`, or `unset` | `{ span:status = error }` |
+| `span:statusMessage` | string | Optional text accompanying the span status | `{ span:statusMessage = "Forbidden" }` |
+| `span:duration` | duration | End minus start time of the span | `{ span:duration > 100ms }` |
+| `span:name` | string | Operation or span name | `{ span:name = "HTTP POST" }` |
+| `span:kind` | kind enum | Span kind | `{ span:kind = server }` |
+| `span:id` | string | Span ID (hex string) | `{ span:id = "0000000000000001" }` |
+| `span:parentID` | string | Parent span ID (hex string) | `{ span:parentID = "000000000000001" }` |
+| `span:childCount` | integer | Number of direct children | `{ span:childCount = 0 }` |
+| `trace:duration` | duration | Max end minus min start across all spans in the trace | `{ trace:duration > 5s }` |
+| `trace:rootName` | string | Name of the root span in the trace | `{ trace:rootName = "HTTP GET" }` |
+| `trace:rootService` | string | Service name of the root span | `{ trace:rootService = "gateway" }` |
+| `trace:id` | string | Trace ID (hex string) | `{ trace:id = "1234567890abcde" }` |
+| `event:name` | string | Name of a span event | `{ event:name = "exception" }` |
+| `event:timeSinceStart` | duration | Event time relative to span start | `{ event:timeSinceStart > 2ms }` |
+| `link:spanID` | string | Linked span ID | `{ link:spanID = "0000000000000001" }` |
+| `link:traceID` | string | Linked trace ID | `{ link:traceID = "1234567890abcde" }` |
+| `instrumentation:name` | string | Instrumentation scope name | `{ instrumentation:name = "grpc" }` |
+| `instrumentation:version` | string | Instrumentation scope version | `{ instrumentation:version = "1.0.0" }` |
+
+<Tip>
+Trace-level intrinsics (`trace:duration`, `trace:rootName`, `trace:rootService`) are significantly faster than span-level intrinsics because they inspect much less data. Prefer them when possible.
+</Tip>
+
+### Quoted attribute names
+
+Attribute names that contain spaces or special characters can be quoted with double quotes:
+
+```traceql
+{ span."attribute name with space" = "value" }
+{ span.attribute."attribute name with space" = "value" }
+```
+
+Only `\"` and `\\` escape sequences are supported within quoted attribute names.
+
+## Comparison operators
+
+| Operator | Meaning |
+|---|---|
+| `=` | Equality |
+| `!=` | Inequality |
+| `>` | Greater than |
+| `>=` | Greater than or equal to |
+| `<` | Less than |
+| `<=` | Less than or equal to |
+| `=~` | Regular expression match |
+| `!~` | Negated regular expression match |
+
+TraceQL uses Go regular expressions. All regular expressions are **fully anchored** — `{ span.foo =~ "bar" }` is treated as `{ span.foo =~ "^bar$" }`. To match a substring, use `{ span.foo =~ ".*bar.*" }`.
+
+Check for the presence or absence of an attribute:
+
+```traceql
+{ span.any_attribute != nil }   // attribute exists
+{ span.any_attribute = nil }    // attribute does not exist
+```
+
+## Arithmetic
+
+TraceQL supports arithmetic expressions inside conditions:
+
+```traceql
+{ span.http.request_content_length > 10 * 1024 * 1024 }
+```
+
+Supported arithmetic operators: `+`, `-`, `*`, `/`, `%`, `^` (power).
+
+## Logical operators within a span selector
+
+Inside a single `{ }` block, use `&&` and `||` to combine field conditions:
+
+```traceql
+{ span.http.status_code >= 400 && span.http.status_code < 500 }
+{ span.http.method = "DELETE" || span.http.method = "PUT" }
+```
+
+Both conditions must evaluate as true on the **same span**.
+
+## Spanset operators
+
+Spanset operators combine multiple span selectors at the **trace** level.
+
+### Logical spanset operators
+
+- `{condA} && {condB}` — Both conditions must find matching spans (on potentially different spans within the same trace).
+- `{condA} || {condB}` — Either condition must find matching spans.
+
+```traceql
+// Trace went through both regions (spans can be different)
+{ resource.cloud.region = "us-east-1" } && { resource.cloud.region = "us-west-1" }
+
+// Trace went through either region
+{ resource.cloud.region = "us-east-1" } || { resource.cloud.region = "us-west-1" }
+```
+
+<Note>
+`{ condA && condB }` (single selector) requires both to be true on the same span. `{ condA } && { condB }` (two selectors) only requires each to be true on some span, potentially different ones.
+</Note>
+
+### Structural operators
+
+Structural operators query the parent-child and sibling relationships between spans. They always return spans from the **right side** of the operator.
+
+| Operator | Name | Description |
+|---|---|---|
+| `{A} >> {B}` | Descendant | `B` spans that are descendants of an `A` span |
+| `{A} << {B}` | Ancestor | `B` spans that are ancestors of an `A` span |
+| `{A} > {B}` | Child | `B` spans that are direct children of an `A` span |
+| `{A} < {B}` | Parent | `B` spans that are direct parents of an `A` span |
+| `{A} ~ {B}` | Sibling | `B` spans that share a parent with an `A` span |
+
+```traceql
+// HTTP API span that led to a specific database call
+{ span.http.url = "/path/of/api" } >> { span.db.name = "db-shard-001" }
+```
+
+### Union structural operators
+
+Union operators return spans from **both sides** of the operator:
+
+| Operator | Description |
+|---|---|
+| `{A} &>> {B}` | Descendants: returns matching spans from A and all descendant B spans |
+| `{A} &<< {B}` | Ancestors: returns matching spans from A and all ancestor B spans |
+| `{A} &> {B}` | Children: returns matching A spans and their direct B children |
+| `{A} &< {B}` | Parents: returns matching A spans and their direct B parents |
+| `{A} &~ {B}` | Siblings: returns matching A and sibling B spans |
+
+```traceql
+// Failing endpoint AND all downstream failing spans
+{ span.http.url = "/path/of/api" && status = error } &>> { status = error }
+```
+
+### Experimental negation operators
+
+These operators look for spans that do **not** have a structural relationship:
+
+| Operator | Description |
+|---|---|
+| `{A} !>> {B}` | `B` spans that are not descendants of an `A` span |
+| `{A} !<< {B}` | `B` spans that are not ancestors of an `A` span |
+| `{A} !> {B}` | `B` spans that are not direct children of an `A` span |
+| `{A} !< {B}` | `B` spans that are not direct parents of an `A` span |
+| `{A} !~ {B}` | `B` spans that do not have an `A` sibling |
+
+```traceql
+// Find leaf spans in the service "foo"
+{ } !< { resource.service.name = "foo" }
+
+// Find the last error in a chain of cascading errors
+{ status = error } !< { status = error }
+```
+
+## Pipeline operators
+
+Pipe `|` chains expressions together. The left side selects spans; each stage further processes the result.
+
+### Aggregators
+
+Aggregators compute statistics over the set of spans in a trace.
+
+| Function | Description |
+|---|---|
+| `count()` | Count of matching spans |
+| `avg(field)` | Average of a numeric field across matching spans |
+| `max(field)` | Maximum value of a numeric field |
+| `min(field)` | Minimum value of a numeric field |
+| `sum(field)` | Sum of a numeric field |
+
+```traceql
+// Traces with more than 10 matching spans
+{ span.http.status_code = 200 } | count() > 3
+
+// Traces where the average span duration exceeds 20ms
+{ } | avg(span:duration) > 20ms
+
+// Traces where total bytes processed exceeded 1 GB
+{ } | sum(span.bytesProcessed) > 1000000000
+```
+
+### Grouping
+
+Use `by()` to group spans by attribute values before aggregating:
+
+```traceql
+// Services with more than 1 error span
+{ status = error } | by(resource.service.name) | count() > 1
+```
+
+### Selection
+
+Use `select()` to retrieve specific fields from matching spans:
+
+```traceql
+{ status = error } | select(span.http.status_code, span.http.url)
+{ span.http.status_code = 200 } | select(resource.service.name)
+```
+
+### Most recent results (experimental)
+
+Use the `most_recent=true` hint to return traces sorted by start time (newest first):
+
+```traceql
+{ } with (most_recent=true)
+{ span.foo = "bar" } >> { status = error } with (most_recent=true)
+```
+
+## Query examples
+
+<CodeGroup>
+
+```traceql Find all error spans
+{ span:status = error }
+```
+
+```traceql Filter by service name
+{ resource.service.name = "frontend" }
+```
+
+```traceql Find slow traces (over 5 seconds)
+{ trace:duration > 5s }
+```
+
+```traceql Filter by HTTP method and status
+{ span.http.method = "GET" && span.http.status_code >= 500 }
+```
+
+```traceql Find specific operation in a service
+{ resource.service.name = "frontend" && span:name = "POST /api/orders" }
+```
+
+```traceql Multi-environment filtering
+{
+  resource.service.namespace = "ecommerce" &&
+  resource.service.name = "frontend" &&
+  resource.deployment.environment = "production" &&
+  span:name = "POST /api/orders"
+}
+```
+
+```traceql Find traces crossing production and staging
+{ resource.deployment.environment = "production" } && { resource.deployment.environment = "staging" }
+```
+
+```traceql Structural: frontend service with a downstream error
+{ resource.service.name = "frontend" } >> { span:status = error }
+```
+
+```traceql Find leaf spans (no children)
+{ span:childCount = 0 }
+```
+
+```traceql Select service names from 200 responses
+{ span.http.status_code = 200 } | select(resource.service.name)
+```
+
+```traceql Service with more than 1 error
+{ span:status = error } | by(resource.service.name) | count() > 1
+```
+
+```traceql Database calls from a specific frontend endpoint
+{ span.service.name = "frontend" && span:name = "GET /api/products/{id}" } && { span.db.system = "postgresql" }
+```
+
+</CodeGroup>
+
+## Performance tips
+
+<AccordionGroup>
+  <Accordion title="Use && only (avoid || and structural operators when possible)">
+    Queries using only logical AND (`&&`) allow Tempo to push filtering down to the Parquet layer (predicate pushdown), which is the most efficient execution path.
+
+    ```traceql
+    // Faster: single selector with &&
+    { span.http.url = "/api" && span.http.status_code != 200 }
+
+    // Slower: two selectors (different semantics too)
+    { span.http.url = "/api" } && { span.http.status_code != 200 }
+    ```
+  </Accordion>
+
+  <Accordion title="Always scope attributes with span. or resource.">
+    Scoped attributes limit Tempo to scanning only the relevant column. Unscoped attributes (`.foo`) force Tempo to check both span and resource columns.
+
+    ```traceql
+    // Fast: scoped
+    { span.http.status_code = 500 }
+
+    // Slow: unscoped
+    { .http.status_code = 500 }
+    ```
+  </Accordion>
+
+  <Accordion title="Prefer trace-level and resource-level intrinsics">
+    Columns for `trace:duration`, `trace:rootName`, `trace:rootService`, and resource attributes are much smaller than span-level columns. Filtering on these fields reduces data scanned.
+
+    ```traceql
+    // Very efficient: trace intrinsic + resource attribute
+    { trace:duration > 5s && resource.service.name = "api" }
+
+    // Also efficient
+    { trace:rootName = "POST /api/orders" && resource.deployment.environment = "production" }
+    ```
+  </Accordion>
+
+  <Accordion title="Access as few attributes as possible">
+    Tempo stores data in columnar format (Parquet) and only reads the columns referenced in your query. Fewer attribute references means less I/O.
+
+    ```traceql
+    // If status_code already identifies errors, skip the status check
+    { span.http.status_code = 500 }  // instead of adding && status = error
+    ```
+  </Accordion>
+
+  <Accordion title="Use sampling for large metrics queries">
+    For metrics queries over very large datasets, enable sampling to return approximate results faster:
+
+    ```traceql
+    { resource.service.name = "api" } | quantile_over_time(span:duration, 0.9) with(sample=true)
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Related resources
+
+- [TraceQL metrics queries](/traceql/metrics-queries) — Generate time-series metrics from traces
+- [TraceQL query editor](/traceql/query-editor) — Write TraceQL queries in Grafana Explore

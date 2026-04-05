@@ -1,0 +1,438 @@
+---
+title: "Search traces"
+description: "Search for traces using TraceQL queries or tag-based filters, and explore discovered tag names and values."
+---
+
+# Search traces
+
+The Tempo Search API finds traces based on span and process attributes. When performing a search, Tempo does a massively parallel search over the given time range and returns the first N results. Even identical searches can differ due to machine load and network latency — TraceQL follows the same behavior.
+
+The API is available on the query-frontend service in microservices mode, or the Tempo endpoint in monolithic mode.
+
+## GET /api/search
+
+Search for traces using either a TraceQL query or tag-based filters. The two modes are mutually exclusive — you cannot combine `q` and `tags` in the same request.
+
+```
+GET /api/search?<params>
+```
+
+### Parameters
+
+**TraceQL search**
+
+<ParamField query="q" type="string">
+  A URL-encoded [TraceQL query](https://grafana.com/docs/tempo/latest/traceql/). Use this for structured, expressive queries. Cannot be combined with `tags`.
+</ParamField>
+
+**Tag-based search**
+
+<ParamField query="tags" type="string">
+  `logfmt`-encoded span-level or process-level attributes to filter on. Values are matched as case-insensitive substrings. Key-value pairs are separated by spaces. Enclose values containing spaces in double quotes. Cannot be combined with `q`.
+
+  Example: `service.name=cartservice http.method=GET`
+</ParamField>
+
+<ParamField query="minDuration" type="string">
+  Find traces with at least this duration. Use Go duration format: `10s`, `100ms`, `30m`.
+</ParamField>
+
+<ParamField query="maxDuration" type="string">
+  Find traces with no greater than this duration. Uses the same format as `minDuration`.
+</ParamField>
+
+**Common parameters**
+
+<ParamField query="limit" type="integer" default="20">
+  Maximum number of search results to return. The default is 20, but is configurable in the querier.
+</ParamField>
+
+<ParamField query="start" type="integer">
+  Unix epoch time in seconds. Along with `end`, defines a time range from which traces are returned. If not provided, Tempo searches only recent data stored in the live store.
+</ParamField>
+
+<ParamField query="end" type="integer">
+  Unix epoch time in seconds. Along with `start`, defines a time range. When both are provided, Tempo also searches the backend store.
+</ParamField>
+
+<ParamField query="spss" type="integer" default="3">
+  Maximum number of spans per span-set returned in the response.
+</ParamField>
+
+### TraceQL search example
+
+Returns all traces that have their status set to error:
+
+```bash
+curl -G -s http://localhost:3200/api/search \
+  --data-urlencode 'q={ status=error }' | jq
+```
+
+```json
+{
+  "traces": [
+    {
+      "traceID": "2f3e0cee77ae5dc9c17ade3689eb2e54",
+      "rootServiceName": "shop-backend",
+      "rootTraceName": "update-billing",
+      "startTimeUnixNano": "1684778327699392724",
+      "durationMs": 557,
+      "spanSets": [
+        {
+          "spans": [
+            {
+              "spanID": "563d623c76514f8e",
+              "startTimeUnixNano": "1684778327735077898",
+              "durationNanos": "446979497",
+              "attributes": [
+                {
+                  "key": "status",
+                  "value": {
+                    "stringValue": "error"
+                  }
+                }
+              ]
+            }
+          ],
+          "matched": 1
+        }
+      ]
+    }
+  ],
+  "metrics": {
+    "totalBlocks": 13
+  }
+}
+```
+
+### Tag-based search example
+
+Returns all traces with `service.name` containing `cartservice` and a minimum duration of 600 ms:
+
+```bash
+curl -G -s http://localhost:3200/api/search \
+  --data-urlencode 'tags=service.name=cartservice' \
+  --data-urlencode 'minDuration=600ms' | jq
+```
+
+```json
+{
+  "traces": [
+    {
+      "traceID": "d6e9329d67b6146a",
+      "rootServiceName": "frontend",
+      "rootTraceName": "/cart",
+      "startTimeUnixNano": "1634727903545000000",
+      "durationMs": 611
+    },
+    {
+      "traceID": "1b1ba462b409200d",
+      "rootServiceName": "frontend",
+      "rootTraceName": "/cart",
+      "startTimeUnixNano": "1634727775935000000",
+      "durationMs": 611
+    }
+  ],
+  "metrics": {
+    "inspectedTraces": 3100,
+    "inspectedBytes": "3811736",
+    "totalBlocks": 3
+  }
+}
+```
+
+## GET /api/search/tags
+
+Retrieves all discovered tag names that can be used in search. The live store's `complete_block_timeout` setting affects how long tags remain available for search. Tag search is also supported in blocks using the `start` and `end` parameters.
+
+```
+GET /api/search/tags?scope=<scope>
+```
+
+### Parameters
+
+<ParamField query="scope" type="string" default="all">
+  Specifies which attribute scope to return tags for.
+
+  - `resource` — resource-level attributes (for example, `service.name`, `host.name`)
+  - `span` — span-level attributes (for example, `http.method`, `http.status_code`)
+  - `intrinsic` — built-in TraceQL attributes (for example, `duration`, `status`, `name`)
+  - `event` — span event attributes
+  - `link` — span link attributes
+  - `instrumentation` — instrumentation scope attributes
+  - _(omitted)_ — all scopes
+</ParamField>
+
+<ParamField query="start" type="integer">
+  Unix epoch time in seconds. Along with `end`, restricts results to a specific time range.
+</ParamField>
+
+<ParamField query="end" type="integer">
+  Unix epoch time in seconds. Along with `start`, restricts results to a specific time range.
+</ParamField>
+
+<ParamField query="limit" type="integer">
+  Maximum number of tag values to return.
+</ParamField>
+
+<ParamField query="maxStaleValues" type="integer">
+  Limits the search for tag names. If Tempo processes this many already-known values without finding a new tag name, the search stops early.
+</ParamField>
+
+### Example
+
+```bash
+curl -G -s http://localhost:3200/api/search/tags?scope=span | jq
+```
+
+```json
+{
+  "tagNames": [
+    "host.name",
+    "http.method",
+    "http.status_code",
+    "http.url",
+    "ip",
+    "name",
+    "region",
+    "sampler.param",
+    "sampler.type",
+    "service.name"
+  ],
+  "metrics": {
+    "inspectedBytes": "630188"
+  }
+}
+```
+
+## GET /api/v2/search/tags
+
+The v2 tags endpoint returns the same information grouped by scope, providing more structure. It also accepts an optional TraceQL filter to narrow results to tags seen on matching spans.
+
+```
+GET /api/v2/search/tags?scope=<scope>&q=<traceql>
+```
+
+### Parameters
+
+<ParamField query="scope" type="string" default="all">
+  Attribute scope: `resource`, `span`, `intrinsic`, `event`, `link`, `instrumentation`, or omit for all scopes.
+</ParamField>
+
+<ParamField query="q" type="string">
+  Optional TraceQL query to filter tag names. Only tags seen on spans matching this filter are returned. Supports a single spanset with `&&` conditions only.
+
+  Example: `{ span.foo = "bar" && resource.baz = "bat" }`
+</ParamField>
+
+<ParamField query="start" type="integer">
+  Unix epoch time in seconds.
+</ParamField>
+
+<ParamField query="end" type="integer">
+  Unix epoch time in seconds.
+</ParamField>
+
+<ParamField query="limit" type="integer">
+  Maximum number of tag names per scope. The query stops once this limit is reached for any scope.
+</ParamField>
+
+<ParamField query="maxStaleValues" type="integer">
+  Maximum stale values to process before stopping the search early.
+</ParamField>
+
+### Example
+
+```bash
+curl -G -s http://localhost:3200/api/v2/search/tags | jq
+```
+
+```json
+{
+  "scopes": [
+    {
+      "name": "resource",
+      "tags": ["k6", "service.name"]
+    },
+    {
+      "name": "span",
+      "tags": [
+        "http.method",
+        "http.status_code",
+        "http.url",
+        "net.host.name",
+        "net.peer.name"
+      ]
+    },
+    {
+      "name": "intrinsic",
+      "tags": [
+        "duration",
+        "kind",
+        "name",
+        "rootName",
+        "rootServiceName",
+        "status",
+        "statusMessage"
+      ]
+    },
+    {
+      "name": "event",
+      "tags": [
+        "exception.message",
+        "exception.stacktrace",
+        "exception.type"
+      ]
+    }
+  ],
+  "metrics": {
+    "inspectedBytes": "377046"
+  }
+}
+```
+
+## GET /api/search/tag/{tag}/values
+
+Retrieves all discovered values for the given tag name. Use this to populate autocomplete for search UIs.
+
+```
+GET /api/search/tag/{tag}/values
+```
+
+### Parameters
+
+<ParamField path="tag" type="string" required>
+  The tag name to retrieve values for. For example, `service.name`.
+</ParamField>
+
+<ParamField query="start" type="integer">
+  Unix epoch time in seconds.
+</ParamField>
+
+<ParamField query="end" type="integer">
+  Unix epoch time in seconds.
+</ParamField>
+
+<ParamField query="limit" type="integer">
+  Maximum number of tag values to return.
+</ParamField>
+
+<ParamField query="maxStaleValues" type="integer">
+  Maximum stale values to process before stopping the search early.
+</ParamField>
+
+### Example
+
+```bash
+curl -G -s http://localhost:3200/api/search/tag/service.name/values | jq
+```
+
+```json
+{
+  "tagValues": [
+    "article-service",
+    "auth-service",
+    "billing-service",
+    "cart-service",
+    "postgres",
+    "shop-backend"
+  ],
+  "metrics": {
+    "inspectedBytes": "431380"
+  }
+}
+```
+
+## GET /api/v2/search/tag/{tag}/values
+
+The v2 tag values endpoint operates on TraceQL identifiers rather than plain tag names and returns typed values. This endpoint is similar to v1 but adds type information for each value.
+
+```
+GET /api/v2/search/tag/{tag}/values
+```
+
+### Parameters
+
+<ParamField path="tag" type="string" required>
+  A TraceQL attribute identifier. For example, `.service.name` for unscoped access, or `resource.service.name` for resource-scoped access.
+</ParamField>
+
+<ParamField query="q" type="string">
+  Optional TraceQL query to filter tag values. Only values seen on spans matching this filter are returned. Supports a single spanset with `&&` conditions only.
+
+  Example: `{ span.http.method = "GET" && resource.cluster = "us-east-1" }`
+
+  Supported:
+  - `{ resource.cluster = "us-east-1" && resource.service = "frontend" }`
+
+  Not supported (OR operator):
+  - `{ resource.cluster = "us-east-1" || resource.service = "frontend" } && { resource.cluster = "us-east-2" }`
+</ParamField>
+
+<ParamField query="start" type="integer">
+  Unix epoch time in seconds.
+</ParamField>
+
+<ParamField query="end" type="integer">
+  Unix epoch time in seconds.
+</ParamField>
+
+<ParamField query="limit" type="integer">
+  Maximum number of tag values to return.
+</ParamField>
+
+<ParamField query="maxStaleValues" type="integer">
+  Maximum stale values to process before stopping the search early.
+</ParamField>
+
+### Response formats
+
+By default returns JSON with type information. Use `Accept: application/vnd.grafana.llm` for a simplified LLM-optimized format.
+
+<Warning>
+  The `application/vnd.grafana.llm` format is subject to change and should not be relied on for programmatic use.
+</Warning>
+
+### Examples
+
+Retrieve all service names with type information:
+
+```bash
+curl -G -s http://localhost:3200/api/v2/search/tag/.service.name/values | jq
+```
+
+```json
+{
+  "tagValues": [
+    { "type": "string", "value": "article-service" },
+    { "type": "string", "value": "auth-service" },
+    { "type": "string", "value": "billing-service" },
+    { "type": "string", "value": "cart-service" },
+    { "type": "string", "value": "postgres" },
+    { "type": "string", "value": "shop-backend" }
+  ],
+  "metrics": {
+    "inspectedBytes": "502756"
+  }
+}
+```
+
+Retrieve service names seen only on spans with `http.method=GET`:
+
+```bash
+curl -G -s http://localhost:3200/api/v2/search/tag/resource.service.name/values \
+  --data-urlencode 'q={ span.http.method = "GET" }' | jq
+```
+
+## Overrides API
+
+The overrides API allows you to get and configure per-tenant overrides at runtime without restarting Tempo.
+
+```
+GET    /api/overrides
+POST   /api/overrides
+PATCH  /api/overrides
+DELETE /api/overrides
+```
+
+For full documentation on user-configurable overrides, refer to the [user-configurable overrides documentation](https://grafana.com/docs/tempo/latest/operations/manage-advanced-systems/user-configurable-overrides/).

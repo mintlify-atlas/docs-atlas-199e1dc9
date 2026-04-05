@@ -1,0 +1,183 @@
+---
+title: "API overview"
+description: "Grafana Tempo exposes HTTP and gRPC APIs for pushing and querying traces, and operating the cluster itself."
+---
+
+# API overview
+
+Grafana Tempo exposes an API for pushing and querying traces, and operating the cluster itself. The API is available over HTTP and gRPC.
+
+## Deployment modes
+
+API endpoints are grouped by service. The same endpoints are exposed in both deployment modes:
+
+- **Microservices mode**: each service exposes its own endpoints on its own port.
+- **Monolithic mode**: the single Tempo process exposes all API endpoints for all services running internally.
+
+In microservices mode, send requests to the specific service (for example, the query-frontend for search and trace retrieval, and the distributor for ingestion). In monolithic mode, all endpoints are available on the same base URL.
+
+## Base URL patterns
+
+<Tabs>
+  <Tab title="Monolithic">
+    ```
+    http://<tempo-host>:3200
+    ```
+    All endpoints are served from this single address.
+  </Tab>
+  <Tab title="Microservices">
+    ```
+    http://<query-frontend-host>:<port>   # search, query
+    http://<distributor-host>:<port>      # ingest
+    http://<compactor-host>:<port>        # compactor ops
+    ```
+    Each service exposes only the endpoints relevant to its role.
+  </Tab>
+</Tabs>
+
+## Authentication
+
+Tempo supports multi-tenancy via the `X-Scope-OrgID` header. When multi-tenancy is enabled, every request must include this header to identify the tenant.
+
+```bash
+curl -H "X-Scope-OrgID: my-tenant" http://localhost:3200/api/search
+```
+
+<Note>
+  When running Tempo in single-tenant mode (the default), the `X-Scope-OrgID` header is not required and is ignored if present.
+</Note>
+
+## Content negotiation
+
+Tempo uses standard HTTP content negotiation headers.
+
+| Header | Description |
+|---|---|
+| `Content-Type: application/json` | Send JSON payloads |
+| `Content-Type: application/protobuf` | Send protobuf payloads |
+| `Accept: application/json` | Request JSON responses (default) |
+| `Accept: application/protobuf` | Request OpenTelemetry protobuf responses |
+| `Accept: application/vnd.grafana.llm` | Request LLM-optimized simplified JSON |
+
+## gRPC API
+
+Tempo uses [gRPC](https://grpc.io) for internal communication and exposes one externally supported streaming interface. The query-frontend implements the `StreamingQuerier` service defined in [`tempo.proto`](https://github.com/grafana/tempo/blob/main/pkg/tempopb/tempo.proto).
+
+By default, the streaming service is available on the gRPC port only. To expose it over the HTTP port (required for Grafana), add the following to your Tempo configuration:
+
+```yaml
+stream_over_http_enabled: true
+```
+
+The `StreamingQuerier` service interface:
+
+```protobuf
+service StreamingQuerier {
+  rpc Search(SearchRequest) returns (stream SearchResponse);
+  rpc SearchTags(SearchTagsRequest) returns (stream SearchTagsResponse) {}
+  rpc SearchTagsV2(SearchTagsRequest) returns (stream SearchTagsV2Response) {}
+  rpc SearchTagValues(SearchTagValuesRequest) returns (stream SearchTagValuesResponse) {}
+  rpc SearchTagValuesV2(SearchTagValuesRequest) returns (stream SearchTagValuesV2Response) {}
+  rpc MetricsQueryRange(QueryRangeRequest) returns (stream QueryRangeResponse) {}
+  rpc MetricsQueryInstant(QueryInstantRequest) returns (stream QueryInstantResponse) {}
+}
+```
+
+<Note>
+  gRPC compression is disabled by default. Refer to the [gRPC compression configuration](https://grafana.com/docs/tempo/latest/configuration/#grpc-compression) for details.
+</Note>
+
+## Health endpoints
+
+These endpoints are available on all services.
+
+### Readiness probe
+
+```
+GET /ready
+```
+
+Returns HTTP 200 when Tempo is ready to serve traffic. Use this for Kubernetes readiness probes.
+
+```bash
+curl http://localhost:3200/ready
+```
+
+### Metrics
+
+```
+GET /metrics
+```
+
+Returns Prometheus exposition format metrics for the running Tempo service.
+
+```bash
+curl http://localhost:3200/metrics
+```
+
+### Profiling
+
+```
+GET /debug/pprof/heap
+GET /debug/pprof/block
+GET /debug/pprof/profile
+GET /debug/pprof/trace
+GET /debug/pprof/goroutine
+GET /debug/pprof/mutex
+```
+
+Returns Go runtime profiling data in the format expected by the [pprof](https://golang.org/pkg/net/http/pprof/) visualization tool.
+
+## Status endpoints
+
+### Status
+
+```
+GET /status
+```
+
+Prints all available status information. Sub-paths expose specific views:
+
+| Endpoint | Description |
+|---|---|
+| `GET /status/version` | Version information |
+| `GET /status/services` | List of services and their current status |
+| `GET /status/endpoints` | Status of all API endpoints |
+| `GET /status/config` | Currently applied configuration in YAML format |
+| `GET /status/runtime_config` | Override (per-tenant) configuration |
+| `GET /status/overrides` | All tenants with non-default overrides |
+| `GET /status/overrides/{tenant}` | Overrides configured for a specific tenant |
+| `GET /status/usage-stats` | Anonymous usage statistics reported to Grafana Labs |
+
+The `/status/config` endpoint accepts an optional `mode` query parameter:
+- `mode=diff`: show differences between defaults and current configuration
+- `mode=defaults`: show default values only
+
+### Build information
+
+```
+GET /api/status/buildinfo
+```
+
+Returns a JSON object with build metadata: `version`, `revision`, `branch`, `buildDate`, `buildUser`, and `goVersion`.
+
+```bash
+curl http://localhost:3200/api/status/buildinfo | jq
+```
+
+## Complete endpoint reference
+
+<Columns cols={2}>
+  <Card title="Ingest traces" icon="upload" href="/api/ingest">
+    Protocols and endpoints for pushing trace data into Tempo, including OTLP, Jaeger, and Zipkin.
+  </Card>
+  <Card title="Query traces by ID" icon="search" href="/api/query-traces">
+    Retrieve a specific trace by its ID using the v1 or v2 HTTP endpoints.
+  </Card>
+  <Card title="Search traces" icon="filter" href="/api/search">
+    Search for traces using TraceQL queries or tag-based filters, and explore discovered tag names and values.
+  </Card>
+  <Card title="TraceQL metrics API" icon="chart-line" href="/api/traceql-metrics">
+    Generate Prometheus-compatible time-series metrics from TraceQL queries using range and instant endpoints.
+  </Card>
+</Columns>

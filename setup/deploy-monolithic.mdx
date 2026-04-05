@@ -1,0 +1,362 @@
+---
+title: "Deploy Tempo (monolithic mode)"
+description: "Learn how to deploy Grafana Tempo in monolithic mode, where all components run in a single process. Suitable for getting started, development, and small-scale deployments."
+---
+
+# Deploy Tempo (monolithic mode)
+
+Monolithic mode runs all Tempo components — distributor, block-builder, live-store, querier, query-frontend, backend-scheduler, and backend-worker — inside a single process. This mode is the default when you start Tempo without specifying a target.
+
+<Info>
+  Tempo v3.0 requires a Kafka-compatible system (such as Apache Kafka, Redpanda, or WarpStream) even in monolithic mode. Kafka serves as the durable write-ahead log that decouples the write and read paths.
+</Info>
+
+Monolithic mode handles modest volumes of trace data without issues given a reasonable amount of resources. When sustained, high-volume traffic is sent to a monolithic deployment it can incur resource pressure — increased CPU/memory leading in worst cases to OOM errors and data loss. For production workloads at scale, use [microservices mode on Kubernetes](/setup/deploy-kubernetes).
+
+<Note>
+  Grafana Tempo does not include an authentication layer. Run an authenticating reverse proxy (for example, nginx) in front of Tempo to prevent unauthorized access.
+</Note>
+
+## Prerequisites
+
+Before you begin, you need:
+
+- **Kafka-compatible message queue** — Redpanda, Apache Kafka, or WarpStream. The [Docker Compose example](#run-with-docker-compose) below uses Redpanda.
+- **Object storage** — S3, GCS, or Azure Blob Storage for production. For local development you can use MinIO (S3-compatible) as shown below.
+- **Docker** (for the Docker path) or a Linux/macOS host to run the binary directly.
+
+## Run with Docker Compose
+
+The Tempo repository ships a ready-to-use Docker Compose example that includes Tempo, Redpanda (Kafka), MinIO (S3), Prometheus, and Grafana.
+
+<Steps>
+  <Step title="Clone the Tempo repository">
+    ```bash
+    git clone https://github.com/grafana/tempo.git
+    cd tempo/example/docker-compose/single-binary
+    ```
+  </Step>
+  <Step title="Start the stack">
+    ```bash
+    docker compose up -d
+    ```
+
+    This starts the following services:
+
+    | Service | Port | Description |
+    |---------|------|-------------|
+    | `tempo` | `3200` | Tempo HTTP API |
+    | `tempo` | `4317` | OTLP gRPC receiver |
+    | `tempo` | `4318` | OTLP HTTP receiver |
+    | `redpanda` | `9092` | Kafka-compatible queue |
+    | `minio` | `9001` | S3-compatible object storage UI |
+    | `prometheus` | `9090` | Metrics backend |
+    | `grafana` | `3000` | Visualization |
+  </Step>
+  <Step title="Verify Tempo is ready">
+    ```bash
+    curl -s http://localhost:3200/ready
+    ```
+    Tempo returns `ready` when all components have initialized successfully.
+  </Step>
+</Steps>
+
+### Docker Compose file explained
+
+The core Tempo service in `docker-compose.yaml`:
+
+```yaml
+services:
+  tempo:
+    image: grafana/tempo:latest
+    depends_on:
+      - redpanda
+    command: "-target=all -config.file=/etc/tempo.yaml"
+    restart: always
+    volumes:
+      - ./tempo.yaml:/etc/tempo.yaml
+      - ./tempo-data:/var/tempo
+    ports:
+      - "3200:3200"   # Tempo HTTP API
+      - "4317:4317"   # OTLP gRPC
+      - "4318:4318"   # OTLP HTTP
+
+  redpanda:
+    image: redpandadata/redpanda:latest
+    ports:
+      - "9092:9092"
+    command: >
+      redpanda start --overprovisioned
+      --mode=dev-container
+      --kafka-addr=PLAINTEXT://0.0.0.0:9092
+      --advertise-kafka-addr=PLAINTEXT://redpanda:9092
+
+  minio:
+    image: minio/minio:latest
+    environment:
+      - MINIO_ACCESS_KEY=tempo
+      - MINIO_SECRET_KEY=supersecret
+    ports:
+      - "9001:9001"
+    entrypoint:
+      - sh
+      - -euc
+      - mkdir -p /data/tempo && minio server /data --console-address ':9001'
+```
+
+The `-target=all` flag selects monolithic mode. All components run in the single `tempo` container.
+
+## Run from binary
+
+<Steps>
+  <Step title="Download the binary">
+    Download the latest Tempo binary from the [Tempo releases page](https://github.com/grafana/tempo/releases).
+
+    ```bash
+    # Example: Linux amd64
+    curl -Lo tempo https://github.com/grafana/tempo/releases/latest/download/tempo_linux_amd64
+    chmod +x tempo
+    ```
+  </Step>
+  <Step title="Create a configuration file">
+    Create `config.yaml` (see the [minimal config example](#minimal-configyaml) below) and adjust the Kafka address and storage settings for your environment.
+  </Step>
+  <Step title="Start Tempo">
+    ```bash
+    ./tempo --config.file=config.yaml
+    ```
+
+    To run in monolithic mode explicitly:
+
+    ```bash
+    ./tempo --target=all --config.file=config.yaml
+    ```
+
+    To enable environment variable expansion in the config (useful for secrets):
+
+    ```bash
+    ./tempo --config.file=config.yaml --config.expand-env=true
+    ```
+  </Step>
+  <Step title="Verify the health check">
+    ```bash
+    curl -s http://localhost:3200/ready
+    ```
+  </Step>
+</Steps>
+
+## Minimal `config.yaml`
+
+This configuration mirrors the single-binary Docker Compose example. Adjust addresses and credentials for your environment.
+
+```yaml
+# Run all components in a single process (monolithic mode)
+stream_over_http_enabled: true
+partition_ring_live_store: true
+
+server:
+  http_listen_port: 3200
+  log_level: info
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: "0.0.0.0:4317"
+        http:
+          endpoint: "0.0.0.0:4318"
+
+# Kafka-compatible queue (required in Tempo 3.0+)
+ingest:
+  enabled: true
+  kafka:
+    address: redpanda:9092   # replace with your Kafka address
+    topic: tempo-ingest
+
+block_builder:
+  consume_cycle_duration: 30s
+
+backend_scheduler:
+  provider:
+    compaction:
+      compaction:
+        block_retention: 336h   # 14 days
+
+backend_worker:
+  backend_scheduler_addr: localhost:9095
+  compaction:
+    block_retention: 336h
+  ring:
+    kvstore:
+      store: memberlist
+
+querier:
+  query_live_store: true
+
+query_frontend:
+  rf1_after: "1999-01-01T00:00:00Z"
+
+storage:
+  trace:
+    backend: s3
+    s3:
+      bucket: tempo
+      endpoint: minio:9000    # replace with your S3 endpoint
+      access_key: tempo       # replace with your access key
+      secret_key: supersecret # replace with your secret key
+      insecure: true          # set false in production with TLS
+    wal:
+      path: /var/tempo/wal
+
+overrides:
+  defaults:
+    metrics_generator:
+      processors: ["span-metrics", "service-graphs"]
+
+usage_report:
+  reporting_enabled: false
+```
+
+## Storage configuration
+
+<Tabs>
+  <Tab title="S3 (AWS)">
+    ```yaml
+    storage:
+      trace:
+        backend: s3
+        s3:
+          bucket: my-tempo-bucket
+          endpoint: s3.us-east-1.amazonaws.com
+          region: us-east-1
+          # Use IAM roles in production instead of static credentials
+          access_key: ${AWS_ACCESS_KEY_ID}
+          secret_key: ${AWS_SECRET_ACCESS_KEY}
+        wal:
+          path: /var/tempo/wal
+    ```
+  </Tab>
+  <Tab title="GCS">
+    ```yaml
+    storage:
+      trace:
+        backend: gcs
+        gcs:
+          bucket_name: my-tempo-bucket
+        wal:
+          path: /var/tempo/wal
+    ```
+
+    GCS authentication uses Application Default Credentials. Set the `GOOGLE_APPLICATION_CREDENTIALS` environment variable or attach a service account to the instance.
+  </Tab>
+  <Tab title="Azure Blob Storage">
+    ```yaml
+    storage:
+      trace:
+        backend: azure
+        azure:
+          container_name: tempo
+          storage_account_name: ${AZURE_STORAGE_ACCOUNT}
+          storage_account_key: ${AZURE_STORAGE_KEY}
+        wal:
+          path: /var/tempo/wal
+    ```
+  </Tab>
+  <Tab title="Local disk (development only)">
+    ```yaml
+    storage:
+      trace:
+        backend: local
+        local:
+          path: /var/tempo/blocks
+        wal:
+          path: /var/tempo/wal
+    ```
+
+    <Warning>
+      Local storage is supported only in monolithic mode. It is not suitable for distributed deployments because all components must share the same disk. Use object storage for any production workload.
+    </Warning>
+  </Tab>
+</Tabs>
+
+## Environment variables and CLI flags
+
+Pass `-config.expand-env=true` to substitute environment variables inside the configuration file:
+
+```bash
+tempo --config.file=config.yaml --config.expand-env=true
+```
+
+Use `${VAR}` or `${VAR:-default_value}` syntax in the YAML file:
+
+```yaml
+storage:
+  trace:
+    s3:
+      access_key: ${AWS_ACCESS_KEY_ID}
+      secret_key: ${AWS_SECRET_ACCESS_KEY:-changeme}
+```
+
+### Key CLI flags
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--target` | `all` | Deployment target. `all` = monolithic mode. |
+| `--config.file` | | Path to the configuration file. |
+| `--config.expand-env` | `false` | Expand environment variables in the config. |
+| `--config.verify` | `false` | Verify the config and exit without starting. |
+| `--server.http-listen-port` | `3200` | HTTP listen port. |
+| `--server.grpc-listen-port` | `9095` | gRPC listen port. |
+| `--log.level` | `info` | Log level: `debug`, `info`, `warn`, `error`. |
+| `--log.format` | `logfmt` | Log format: `logfmt` or `json`. |
+| `--multitenancy.enabled` | `false` | Enable multi-tenancy (requires `X-Scope-OrgID` header). |
+
+Verify a configuration file without starting Tempo:
+
+```bash
+tempo --config.file=config.yaml --config.verify
+```
+
+## Health check and readiness
+
+Tempo exposes a `/ready` HTTP endpoint that returns `ready` when the process is fully initialized:
+
+```bash
+curl http://localhost:3200/ready
+# ready
+```
+
+Use this in Docker health checks. Because the Tempo image uses a distroless base (no shell or `curl`), use the built-in `--health` flag instead:
+
+```dockerfile
+HEALTHCHECK CMD ["/tempo", "--health"]
+```
+
+For Kubernetes, configure an `httpGet` readiness probe directly:
+
+```yaml
+readinessProbe:
+  httpGet:
+    path: /ready
+    port: 3200
+  initialDelaySeconds: 15
+  periodSeconds: 10
+```
+
+Check Tempo's version and build information:
+
+```bash
+curl http://localhost:3200/api/status/buildinfo
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Configuration reference" icon="sliders" href="/setup/configuration">
+    Explore all configuration options for Tempo including storage, ingest, overrides, and more.
+  </Card>
+  <Card title="Deploy on Kubernetes" icon="cloud" href="/setup/deploy-kubernetes">
+    Scale to production with the Tempo Helm charts and microservices mode.
+  </Card>
+</CardGroup>

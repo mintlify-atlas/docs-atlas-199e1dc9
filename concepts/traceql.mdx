@@ -1,0 +1,249 @@
+---
+title: TraceQL overview
+description: TraceQL is Tempo's query language for selecting and filtering traces. It uses syntax inspired by PromQL and LogQL and supports span selectors, pipeline operators, structural operators, and aggregations.
+keywords:
+  - TraceQL
+  - query language
+  - traces
+  - spans
+  - intrinsics
+  - attributes
+---
+
+# TraceQL overview
+
+TraceQL is a query language designed for selecting traces in Tempo. It uses similar syntax and semantics to [PromQL](https://prometheus.io/docs/prometheus/latest/querying/basics/) and [LogQL](https://grafana.com/docs/loki/latest/logql/), where possible.
+
+Traces have a tree structure — with a root, branches, and leaves — arbitrary key/value data at any location, and timestamps. TraceQL lets you query this structure to answer questions that go beyond finding isolated events: you can find sequences of events, cross-service relationships, structural patterns, and aggregate metrics derived from spans.
+
+TraceQL requires the Apache Parquet columnar block format, which is the default block format for Tempo.
+
+## Basic syntax
+
+A TraceQL query is evaluated on one trace at a time. It is structured as a set of chained expressions called a **pipeline**.
+
+Curly brackets `{}` select a set of spans from available traces. The simplest query matches all spans:
+
+```traceql
+{ }
+```
+
+Conditions inside the braces are applied to each span. If a span matches, it is returned. Each expression in the pipeline selects or discards spansets from the result set.
+
+For example, this query finds all spans with an HTTP status code in the 2xx range, then filters to traces with more than two such spans:
+
+```traceql
+{ span.http.status_code >= 200 && span.http.status_code < 300 } | count() > 2
+```
+
+## Attribute scopes
+
+TraceQL distinguishes between two types of span data:
+
+- **Intrinsic fields** — fundamental properties built into the span, accessed with `<scope>:` (colon separator)
+- **Attribute fields** — custom key/value pairs added by instrumentation, accessed with `<scope>.` (dot separator)
+
+### Intrinsic fields
+
+| Field | Type | Description | Example |
+|---|---|---|---|
+| `span:status` | status enum | `error`, `ok`, or `unset` | `{ span:status = error }` |
+| `span:statusMessage` | string | Optional text accompanying the span status | `{ span:statusMessage = "Forbidden" }` |
+| `span:duration` | duration | End minus start time of the span | `{ span:duration > 100ms }` |
+| `span:name` | string | Operation or span name | `{ span:name = "HTTP POST" }` |
+| `span:kind` | kind enum | `server`, `client`, `producer`, `consumer`, `internal`, `unspecified` | `{ span:kind = server }` |
+| `span:id` | string | Span ID as a hex string | `{ span:id = "0000000000000001" }` |
+| `span:parentID` | string | Parent span ID as a hex string | `{ span:parentID = "000000000000001" }` |
+| `span:childCount` | integer | Number of direct children of the span | `{ span:childCount > 0 }` |
+| `trace:duration` | duration | `max(end) - min(start)` across all spans in the trace | `{ trace:duration > 5s }` |
+| `trace:rootName` | string | Name of the root span, if it exists | `{ trace:rootName = "HTTP GET" }` |
+| `trace:rootService` | string | Service name of the root span, if it exists | `{ trace:rootService = "gateway" }` |
+| `trace:id` | string | Trace ID as a hex string | `{ trace:id = "1234567890abcde" }` |
+| `event:name` | string | Name of a span event | `{ event:name = "exception" }` |
+| `event:timeSinceStart` | duration | Time of event relative to span start | `{ event:timeSinceStart > 2ms }` |
+| `link:spanID` | string | Link span ID as a hex string | `{ link:spanID = "0000000000000001" }` |
+| `link:traceID` | string | Link trace ID as a hex string | `{ link:traceID = "1234567890abcde" }` |
+| `instrumentation:name` | string | Instrumentation scope name | `{ instrumentation:name = "grpc" }` |
+| `instrumentation:version` | string | Instrumentation scope version | `{ instrumentation:version = "1.0.0" }` |
+
+<Tip>
+The trace-level intrinsics `trace:duration`, `trace:rootName`, and `trace:rootService` are the same for all spans in the same trace. They are significantly more performant than span-level intrinsics because they inspect far less data. Prefer them whenever possible.
+</Tip>
+
+### Resource vs span attributes
+
+Attributes are prefixed with their scope followed by a dot:
+
+```traceql
+{ span.http.method = "GET" }
+{ resource.service.name = "frontend" }
+{ resource.deployment.environment = "production" }
+{ event.exception.message =~ ".*something went wrong.*" }
+{ link.opentracing.ref_type = "child_of" }
+```
+
+- **`span.`** — attributes set on the span itself (for example, `http.method`, `db.statement`)
+- **`resource.`** — attributes set on the resource (for example, `service.name`, `k8s.pod.name`)
+- **`event.`** — attributes on span events (point-in-time occurrences within a span)
+- **`link.`** — attributes on span links (causal relationships to other spans)
+
+## Query examples
+
+### Find traces of a specific operation
+
+```traceql
+{ resource.service.name = "frontend" && span:name = "POST /api/orders" }
+```
+
+### Find traces with errors on a specific service
+
+```traceql
+{
+  resource.service.name = "frontend" &&
+  span:name = "POST /api/orders" &&
+  span:status = error
+}
+```
+
+### Find traces with HTTP 5xx errors
+
+```traceql
+{
+  resource.service.name = "frontend" &&
+  span:name = "POST /api/orders" &&
+  span.http.status_code >= 500
+}
+```
+
+### Find slow traces
+
+```traceql
+{ trace:duration > 5s }
+```
+
+### Find traces spanning two services (multi-span condition)
+
+Find traces involving the `frontend` service that also accessed a PostgreSQL database:
+
+```traceql
+{ resource.service.name = "frontend" && span:name = "GET /api/products/{id}" } && { span.db.system = "postgresql" }
+```
+
+### Use structural operators to find error descendants
+
+Find traces that include the `frontend` service, where either that service or a downstream service has a span in error state:
+
+```traceql
+{ resource.service.name = "frontend" } >> { span:status = error }
+```
+
+### Aggregate spans with pipeline operators
+
+Find traces where more than one span in the same service produced an error:
+
+```traceql
+{ span:status = error } | by(resource.service.name) | count() > 1
+```
+
+### Find traces passing through specific environments
+
+Find traces that went through both production and staging simultaneously (useful for detecting misconfiguration):
+
+```traceql
+{ resource.deployment.environment = "production" } && { resource.deployment.environment = "staging" }
+```
+
+## Pipeline operators
+
+Pipeline operators (`|`) apply transformations or aggregations after the initial span selection:
+
+| Operator | Description | Example |
+|---|---|---|
+| `count()` | Number of spans in the spanset | `{ span:status = error } \| count() > 3` |
+| `avg(field)` | Average of a numeric field | `avg(span:duration) > 20ms` |
+| `max(field)` | Maximum value of a numeric field | `max(span:duration) > 1s` |
+| `min(field)` | Minimum value of a numeric field | `min(span:duration) < 5ms` |
+| `sum(field)` | Sum of a numeric field | `sum(span.bytesProcessed) > 1000000000` |
+| `by(field)` | Group results by a field | `{ span:status = error } \| by(resource.service.name)` |
+| `select(field, ...)` | Include specific fields in the result | `{ span:status = error } \| select(span.http.url)` |
+
+## Comparison operators
+
+| Operator | Description |
+|---|---|
+| `=` | Equality |
+| `!=` | Inequality |
+| `>` | Greater than |
+| `>=` | Greater than or equal to |
+| `<` | Less than |
+| `<=` | Less than or equal to |
+| `=~` | Regular expression match (fully anchored) |
+| `!~` | Negated regular expression |
+
+<Note>
+Regular expressions in TraceQL are fully anchored at both ends, matching PromQL behavior. To match a substring, use `.*` wildcards: `{ span.http.url =~ ".*api.*" }`.
+</Note>
+
+## Structural operators
+
+Structural operators let you query relationships between spans in a trace tree:
+
+| Operator | Description |
+|---|---|
+| `{A} >> {B}` | Descendant: B is a descendant of A |
+| `{A} << {B}` | Ancestor: B is an ancestor of A |
+| `{A} > {B}` | Child: B is a direct child of A |
+| `{A} < {B}` | Parent: B is a direct parent of A |
+| `{A} ~ {B}` | Sibling: A and B share a parent |
+
+For example, to find a trace where a specific HTTP API interacted with a specific database shard:
+
+```traceql
+{ span.http.url = "/path/of/api" } >> { span.db.name = "db-shard-001" }
+```
+
+## How to run TraceQL queries
+
+<Tabs>
+  <Tab title="Grafana Explore">
+    1. Open Grafana and navigate to **Explore**.
+    2. Select the **Tempo** data source.
+    3. Choose the **Search** tab to use the query builder, or the **TraceQL** tab to write raw queries.
+    4. Select **Run query**.
+  </Tab>
+  <Tab title="HTTP API">
+    Query the Tempo API directly using the `q` parameter:
+
+    ```bash
+    curl -G http://localhost:3200/api/search \
+      --data-urlencode 'q={ span:status = error }' \
+      --data-urlencode 'limit=20'
+    ```
+  </Tab>
+  <Tab title="Traces Drilldown">
+    The Traces Drilldown plugin in Grafana provides an opinionated, non-query-based approach to exploring traces. Navigate to:
+
+    ```
+    http://localhost:3000/a/grafana-exploretraces-app
+    ```
+
+    Use the filter bar to explore rate, error rate, and duration without writing TraceQL queries.
+  </Tab>
+</Tabs>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Construct a TraceQL query" icon="book-open" href="https://grafana.com/docs/tempo/latest/traceql/construct-traceql-queries/">
+    Full language reference: aggregations, grouping, arithmetic, selection, and the most_recent hint.
+  </Card>
+  <Card title="TraceQL metrics queries" icon="chart-line" href="https://grafana.com/docs/tempo/latest/metrics-from-traces/metrics-queries/">
+    Generate time-series metrics from traces using TraceQL metrics expressions.
+  </Card>
+  <Card title="Query editor in Grafana" icon="pencil" href="https://grafana.com/docs/tempo/latest/traceql/query-editor/">
+    Use the Grafana TraceQL query editor and visual query builder.
+  </Card>
+  <Card title="Architecture" icon="sitemap" href="/concepts/architecture">
+    Understand how Tempo stores and retrieves trace data using Parquet blocks and object storage.
+  </Card>
+</CardGroup>

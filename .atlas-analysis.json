@@ -1,0 +1,108 @@
+{
+  "projectType": "infrastructure",
+  "projectName": "Grafana Tempo",
+  "projectDescription": "A high-volume, minimal-dependency distributed tracing backend that stores traces in object storage and supports TraceQL for powerful trace querying.",
+  "theme": "aspen",
+  "primaryColor": "#f18227",
+  "lightColor": "#f3ca41",
+  "darkColor": "#14151d",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "concepts/architecture",
+              "concepts/traceql",
+              "quickstart"
+            ]
+          },
+          {
+            "group": "Setup & Deployment",
+            "pages": [
+              "setup/deploy-monolithic",
+              "setup/deploy-kubernetes",
+              "setup/configuration",
+              "setup/upgrade"
+            ]
+          },
+          {
+            "group": "Querying Traces",
+            "pages": [
+              "traceql/query-language",
+              "traceql/metrics-queries",
+              "traceql/query-editor"
+            ]
+          },
+          {
+            "group": "Metrics from Traces",
+            "pages": [
+              "metrics/metrics-generator",
+              "metrics/service-graphs",
+              "metrics/span-metrics"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/storage-backends",
+              "operations/multitenancy",
+              "operations/caching",
+              "operations/monitoring",
+              "operations/tempo-cli",
+              "operations/troubleshooting"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "HTTP API",
+            "pages": [
+              "api/overview",
+              "api/ingest",
+              "api/query-traces",
+              "api/search",
+              "api/traceql-metrics"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "High-scale distributed tracing backend requiring only object storage (S3, GCS, Azure)",
+    "TraceQL — a purpose-built query language for traces inspired by PromQL and LogQL",
+    "TraceQL Metrics — generate Prometheus-compatible metrics directly from trace data",
+    "Metrics Generator for service graphs and span metrics from traces",
+    "Multi-protocol ingestion: OpenTelemetry, Jaeger, Zipkin",
+    "Monolithic and microservices deployment modes",
+    "Kafka-backed write path for durable, scalable ingestion",
+    "Apache Parquet columnar storage format for efficient querying",
+    "Deep Grafana integration with native data source support",
+    "Multi-tenancy support with per-tenant overrides"
+  ],
+  "publicApiSurface": [
+    "GET /api/traces/<traceID>",
+    "GET /api/v2/traces/<traceID>",
+    "GET /api/search",
+    "GET /api/search/tags",
+    "GET /api/v2/search/tags",
+    "GET /api/search/tag/<tag>/values",
+    "GET /api/v2/search/tag/<tag>/values",
+    "GET /api/metrics/query_range",
+    "GET /api/metrics/query",
+    "GET /api/overrides",
+    "GET /ready",
+    "GET /metrics",
+    "GET /status",
+    "GET /api/status/buildinfo",
+    "GET /usage_metrics",
+    "gRPC StreamingQuerier: Search, SearchTags, SearchTagValues, MetricsQueryRange"
+  ]
+}

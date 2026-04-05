@@ -1,0 +1,184 @@
+---
+title: "Ingest traces"
+description: "Tempo supports multiple protocols for receiving trace data, including OpenTelemetry, Jaeger, and Zipkin."
+---
+
+# Ingest traces
+
+The Tempo distributor uses the OpenTelemetry Collector receivers as a foundation to ingest trace data. These APIs are meant to be consumed by the corresponding client SDK or pipeline component, such as Grafana Alloy, OpenTelemetry Collector, or Jaeger Agent.
+
+## Supported protocols
+
+| Protocol | Type | Default port | Docs |
+|---|---|---|---|
+| OpenTelemetry (OTLP) | gRPC | 4317 | [OTLP spec](https://opentelemetry.io/docs/specs/otlp/) |
+| OpenTelemetry (OTLP) | HTTP | 4318 | [OTLP spec](https://opentelemetry.io/docs/specs/otlp/) |
+| Jaeger | Thrift Compact | 6831 (UDP) | [Jaeger APIs](https://www.jaegertracing.io/docs/latest/apis/#span-reporting-apis) |
+| Jaeger | Thrift Binary | 6832 (UDP) | [Jaeger APIs](https://www.jaegertracing.io/docs/latest/apis/#span-reporting-apis) |
+| Jaeger | Thrift HTTP | 14268 | [Jaeger APIs](https://www.jaegertracing.io/docs/latest/apis/#span-reporting-apis) |
+| Jaeger | gRPC | 14250 | [Jaeger APIs](https://www.jaegertracing.io/docs/latest/apis/#span-reporting-apis) |
+| Zipkin | HTTP | 9411 | [Zipkin API](https://zipkin.io/zipkin-api/) |
+
+<Note>
+  If you are using Grafana Enterprise Traces (GET), only the OpenTelemetry OTLP protocols are supported (gRPC on port 4317, HTTP on port 4318).
+</Note>
+
+## Sending spans via OTLP HTTP
+
+OTLP HTTP is the most interoperable ingestion path and works with any OpenTelemetry-compatible SDK. Tempo listens on port `4318` for OTLP HTTP spans at `/v1/traces`.
+
+<Steps>
+  <Step title="Get the current time in nanoseconds">
+    The `startTimeUnixNano` and `endTimeUnixNano` fields must be in nanoseconds. Under Linux, use:
+
+    ```bash
+    date +%s%N
+    ```
+
+    Or multiply a millisecond epoch value by `1000000`:
+
+    ```bash
+    echo $(($(date +%s%3N) * 1000000))
+    ```
+  </Step>
+
+  <Step title="Push a span with curl">
+    Replace `startTimeUnixNano` and `endTimeUnixNano` with values from the last 24 hours so the trace appears within the default search window.
+
+    ```bash
+    curl -X POST \
+      -H 'Content-Type: application/json' \
+      http://localhost:4318/v1/traces \
+      -d '{
+        "resourceSpans": [{
+          "resource": {
+            "attributes": [{
+              "key": "service.name",
+              "value": {
+                "stringValue": "my.service"
+              }
+            }]
+          },
+          "scopeSpans": [{
+            "scope": {
+              "name": "my.library",
+              "version": "1.0.0",
+              "attributes": [{
+                "key": "my.scope.attribute",
+                "value": {
+                  "stringValue": "some scope attribute"
+                }
+              }]
+            },
+            "spans": [{
+              "traceId": "5B8EFFF798038103D269B633813FC700",
+              "spanId": "EEE19B7EC3C1B100",
+              "name": "I am a span!",
+              "startTimeUnixNano": 1689969302000000000,
+              "endTimeUnixNano": 1689970000000000000,
+              "kind": 2,
+              "attributes": [{
+                "key": "my.span.attr",
+                "value": {
+                  "stringValue": "some value"
+                }
+              }]
+            }]
+          }]
+        }]
+      }'
+    ```
+  </Step>
+
+  <Step title="Verify the trace was ingested">
+    Query Tempo by trace ID to confirm the span was received:
+
+    ```bash
+    curl http://localhost:3200/api/v2/traces/5b8efff798038103d269b633813fc700
+    ```
+
+    You can also search by service name using TraceQL:
+
+    ```bash
+    curl -G -s http://localhost:3200/api/search \
+      --data-urlencode 'q={ .service.name = "my.service" }' | jq
+    ```
+  </Step>
+</Steps>
+
+## Distributor configuration
+
+Configure which protocols the distributor accepts in your Tempo configuration file:
+
+```yaml
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: "0.0.0.0:4317"
+        http:
+          endpoint: "0.0.0.0:4318"
+    jaeger:
+      protocols:
+        thrift_compact:
+          endpoint: "0.0.0.0:6831"
+        thrift_binary:
+          endpoint: "0.0.0.0:6832"
+        thrift_http:
+          endpoint: "0.0.0.0:14268"
+        grpc:
+          endpoint: "0.0.0.0:14250"
+    zipkin:
+      endpoint: "0.0.0.0:9411"
+```
+
+## Grafana Alloy pipeline
+
+Grafana Alloy can receive traces from your applications and forward them to Tempo. A minimal OTLP pipeline:
+
+```river
+otelcol.receiver.otlp "default" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+
+  output {
+    traces = [otelcol.exporter.otlp.tempo.input]
+  }
+}
+
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = "http://localhost:4317"
+  }
+}
+```
+
+## Rate limits and backpressure
+
+The distributor enforces rate limits on incoming trace data. When a tenant exceeds its configured ingestion rate, the distributor returns an HTTP `429 Too Many Requests` response. Clients should implement exponential backoff and retry logic.
+
+Rate limits are configured per-tenant in the overrides section:
+
+```yaml
+overrides:
+  defaults:
+    ingestion:
+      rate_strategy: local
+      rate_limit_bytes_per_second: 15000000   # 15 MB/s
+      burst_size_bytes: 20000000              # 20 MB burst
+      max_traces_per_user: 10000
+      max_bytes_per_trace: 5000000            # 5 MB per trace
+```
+
+## Kafka-backed write path
+
+Tempo supports a Kafka-backed write path for high-throughput deployments. In this mode, the distributor publishes received spans to a Kafka topic, and a separate ingester reads from the topic and writes to the backend. This decouples the ingest and write paths and allows each to scale independently.
+
+<Note>
+  The Kafka write path is an optional deployment mode and requires additional configuration. Refer to the [Tempo Kafka configuration documentation](https://grafana.com/docs/tempo/latest/configuration/) for details.
+</Note>

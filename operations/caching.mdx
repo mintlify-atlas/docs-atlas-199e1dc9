@@ -1,0 +1,201 @@
+---
+title: "Caching"
+description: "Configure Memcached or Redis caching in Grafana Tempo to improve query performance by caching bloom filters, Parquet metadata, and search results."
+---
+
+# Caching
+
+Caching improves query performance by storing frequently accessed data in a fast in-memory store, reducing round-trips to object storage. Tempo uses an external cache — it does not include a built-in cache.
+
+Tempo supports two cache backends:
+
+- [Memcached](https://memcached.org/) — the default in Tanka and Helm examples
+- [Redis](https://redis.io/) — experimental support
+
+## What gets cached
+
+Tempo assigns each cache entry a **role** that determines what kind of data it stores. Multiple caches can be configured, each serving different roles.
+
+| Role | Description |
+|---|---|
+| `bloom` | Bloom filters for trace ID lookup. Accessed on every query — caching these is critical for performance. |
+| `parquet-footer` | Parquet footer metadata. Useful for both search and trace-by-ID lookups. |
+| `parquet-page` | Parquet data pages. **High volume** — caches most reads from Parquet files. Use with caution and only with a large cache. |
+| `frontend-search` | Frontend search job results. Reduces repeated backend queries for the same search. |
+
+## Why caching matters
+
+The querier accesses bloom filters for all backend blocks on every trace lookup. The total size of all bloom filters is the minimum cache working set. In larger deployments, the working set can exceed the available cache capacity, which causes high eviction rates and low hit rates.
+
+Tempo provides two configuration parameters to limit which bloom filters are cached:
+
+```yaml
+storage:
+  trace:
+    # Minimum compaction level for a block's bloom filter to be cached.
+    # Blocks at lower compaction levels are smaller and change more frequently.
+    # Example: cache_min_compaction_level: 2
+    cache_min_compaction_level: 2
+
+    # Maximum block age to qualify for bloom filter caching.
+    # Older blocks that are unlikely to be queried can be excluded.
+    # Example: cache_max_block_age: 48h
+    cache_max_block_age: 48h
+```
+
+Use these two parameters together to narrow down which bloom filters are cached, thereby reducing the eviction rate and increasing the hit rate.
+
+<Tip>
+Use the `tempo-cli list cache-summary` command to print the number of bloom filter shards per day and per compaction level. Use that output to choose appropriate values for `cache_min_compaction_level` and `cache_max_block_age`. See [tempo-cli](/operations/tempo-cli) for details.
+</Tip>
+
+## Configuration
+
+Cache configuration is defined in the top-level `cache` block. Multiple caches can be listed under `caches`, each with one or more roles.
+
+### Memcached
+
+```yaml
+cache:
+  background:
+    # Number of goroutines for background write-back. Default: 10
+    writeback_goroutines: 10
+    # Number of key batches to buffer for background write-back. Default: 10000
+    writeback_buffer: 10000
+
+  caches:
+    - roles:
+        - bloom
+        - parquet-footer
+      memcached:
+        # Hostname for the Memcached service
+        host: memcached
+        # SRV service name used for DNS discovery. Default: memcached
+        service: memcached-client
+        # Maximum time to wait before giving up on a Memcached request. Default: 100ms
+        timeout: 500ms
+        # Maximum number of idle connections in the pool. Default: 16
+        max_idle_conns: 16
+        # How often to poll DNS for Memcached server addresses. Default: 1m
+        update_interval: 1m
+        # Use consistent hashing to distribute keys. Default: true
+        consistent_hash: true
+        # Trip the circuit breaker after this many consecutive dial failures. Default: 10
+        circuit_breaker_consecutive_failures: 10
+        # Duration the circuit breaker stays open after tripping. Default: 10s
+        circuit_breaker_timeout: 10s
+        # TTL for cached entries
+        ttl: 1h
+```
+
+#### Using DNS service discovery
+
+To connect to multiple Memcached nodes discovered via DNS, use `addresses` instead of `host`:
+
+```yaml
+cache:
+  caches:
+    - roles:
+        - bloom
+      memcached:
+        addresses: dns+memcached:11211
+```
+
+### Redis
+
+<Note>
+Redis support is experimental.
+</Note>
+
+```yaml
+cache:
+  caches:
+    - roles:
+        - parquet-footer
+        - frontend-search
+      redis:
+        # Redis endpoint
+        endpoint: redis:6379
+        # Maximum time to wait for a Redis request. Default: 100ms
+        timeout: 500ms
+        # How long cached keys live in Redis. Default: 0 (no expiration)
+        expiration: 1h
+        # Database index. Default: 0
+        db: 0
+        # Maximum number of connections in the pool. Default: 0 (unlimited)
+        pool-size: 20
+        # Redis password
+        # password: secret
+        # Enable TLS
+        tls-enabled: false
+```
+
+#### Redis Sentinel
+
+```yaml
+cache:
+  caches:
+    - roles:
+        - bloom
+      redis:
+        endpoint: redis-sentinel:26379
+        master-name: redis-master
+        expiration: 1h
+```
+
+### Mixed backends (Memcached + Redis)
+
+You can assign different roles to different backends. Each role must be unique across all configured caches.
+
+```yaml
+cache:
+  background:
+    writeback_goroutines: 5
+  caches:
+    - roles:
+        - parquet-footer
+      memcached:
+        host: memcached-instance
+    - roles:
+        - bloom
+      redis:
+        endpoint: redis-instance
+```
+
+## Monitoring cache hit rates
+
+Use the `tempo_memcache_request_duration_seconds_count` metric to monitor Memcached request rates and errors, broken down by status code:
+
+```promql
+sum by (status_code) (
+  rate(tempo_memcache_request_duration_seconds_count{}[$__rate_interval])
+)
+```
+
+A high rate of non-2xx status codes indicates connection issues, such as exceeding Memcached's connection limit.
+
+## Memcached connection limits
+
+By default, Memcached has a connection limit of 1024. As a Tempo cluster grows, the number of Tempo instances connecting to Memcached increases. When the connection limit is exceeded, Memcached refuses new connections but existing connections continue to function. You will see errors like:
+
+```
+accept4(): No file descriptors available
+Too many open connections
+```
+
+To observe the number of open connections, use the [memcached_exporter](https://github.com/prometheus/memcached_exporter) metric `memcached_current_connections`. Resolve connection limit issues by increasing the Memcached connection limit when deploying Memcached.
+
+## Cache size recommendations
+
+The minimum effective cache size is the total size of all bloom filters for your active blocks. Use `tempo-cli list cache-summary` to get a per-day, per-compaction-level breakdown of bloom filter shard counts to estimate the required cache capacity.
+
+For typical deployments:
+
+- Start by caching bloom filters and Parquet footers (`bloom` and `parquet-footer` roles).
+- Only add `parquet-page` if you have a very large cache available and need to optimize repeated searches over the same blocks.
+- Set `cache_min_compaction_level` and `cache_max_block_age` to limit the bloom filter working set to recently-compacted, recently-written blocks, which are queried most frequently.
+
+## Further reading
+
+- [tempo-cli list cache-summary](/operations/tempo-cli) — analyze your bloom filter cache footprint
+- [Configuration reference](/setup/configuration) — full `cache` block reference

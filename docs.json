@@ -1,122 +1,95 @@
 {
   "$schema": "https://mintlify.com/docs.json",
-  "theme": "mint",
-  "name": "Mint Starter Kit",
+  "name": "Grafana Tempo",
+  "theme": "aspen",
   "colors": {
-    "primary": "#16A34A",
-    "light": "#07C983",
-    "dark": "#15803D"
+    "primary": "#f18227",
+    "light": "#f3ca41",
+    "dark": "#14151d"
   },
-  "favicon": "/favicon.svg",
+  "favicon": "https://media.brand.dev/bb8a974e-ae69-4422-8e9e-3ccdc77c4172.jpg",
+  "logo": {
+    "light": "https://media.brand.dev/bdcf0700-128d-4d61-87f1-55f3321b741c.svg",
+    "dark": "https://media.brand.dev/bdcf0700-128d-4d61-87f1-55f3321b741c.svg"
+  },
+  "navbar": {
+    "primary": {
+      "type": "github",
+      "href": "https://github.com/grafana/tempo"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/grafana/tempo"
+    }
+  },
   "navigation": {
     "tabs": [
       {
-        "tab": "Guides",
+        "tab": "Documentation",
         "groups": [
           {
-            "group": "Getting started",
+            "group": "Get Started",
             "pages": [
-              "index",
-              "quickstart",
-              "development"
+              "introduction",
+              "concepts/architecture",
+              "concepts/traceql",
+              "quickstart"
             ]
           },
           {
-            "group": "Customization",
+            "group": "Setup & Deployment",
             "pages": [
-              "essentials/settings",
-              "essentials/navigation"
+              "setup/deploy-monolithic",
+              "setup/deploy-kubernetes",
+              "setup/configuration",
+              "setup/upgrade"
             ]
           },
           {
-            "group": "Writing content",
+            "group": "Querying Traces",
             "pages": [
-              "essentials/markdown",
-              "essentials/code",
-              "essentials/images",
-              "essentials/reusable-snippets"
+              "traceql/query-language",
+              "traceql/metrics-queries",
+              "traceql/query-editor"
             ]
           },
           {
-            "group": "AI tools",
+            "group": "Metrics from Traces",
             "pages": [
-              "ai-tools/cursor",
-              "ai-tools/claude-code",
-              "ai-tools/windsurf"
+              "metrics/metrics-generator",
+              "metrics/service-graphs",
+              "metrics/span-metrics"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/storage-backends",
+              "operations/multitenancy",
+              "operations/caching",
+              "operations/monitoring",
+              "operations/tempo-cli",
+              "operations/troubleshooting"
             ]
           }
         ]
       },
       {
-        "tab": "API reference",
+        "tab": "API Reference",
         "groups": [
           {
-            "group": "API documentation",
+            "group": "HTTP API",
             "pages": [
-              "api-reference/introduction"
-            ]
-          },
-          {
-            "group": "Endpoint examples",
-            "pages": [
-              "api-reference/endpoint/get",
-              "api-reference/endpoint/create",
-              "api-reference/endpoint/delete",
-              "api-reference/endpoint/webhook"
+              "api/overview",
+              "api/ingest",
+              "api/query-traces",
+              "api/search",
+              "api/traceql-metrics"
             ]
           }
         ]
       }
-    ],
-    "global": {
-      "anchors": [
-        {
-          "anchor": "Documentation",
-          "href": "https://mintlify.com/docs",
-          "icon": "book-open-cover"
-        },
-        {
-          "anchor": "Blog",
-          "href": "https://mintlify.com/blog",
-          "icon": "newspaper"
-        }
-      ]
-    }
-  },
-  "logo": {
-    "light": "/logo/light.svg",
-    "dark": "/logo/dark.svg"
-  },
-  "navbar": {
-    "links": [
-      {
-        "label": "Support",
-        "href": "mailto:hi@mintlify.com"
-      }
-    ],
-    "primary": {
-      "type": "button",
-      "label": "Dashboard",
-      "href": "https://dashboard.mintlify.com"
-    }
-  },
-  "contextual": {
-    "options": [
-     "copy",
-     "view",
-     "chatgpt",
-     "claude",
-     "perplexity",
-     "mcp",
-     "cursor",
-     "vscode"
-   ]
-  },
-  "footer": {
-    "socials": {
-      "x": "https://x.com/mintlify",
-      "github": "https://github.com/mintlify",
-      "linkedin": "https://linkedin.com/company/mintlify"
-    }
+    ]
   }
 }

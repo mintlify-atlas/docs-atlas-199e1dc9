@@ -1,0 +1,478 @@
+---
+title: "Upgrade Tempo"
+description: "Learn how to upgrade Grafana Tempo between versions. Covers the general upgrade procedure, version-specific breaking changes from Tempo 2.1 through 3.0, rollback procedures, and how to verify your running version."
+---
+
+# Upgrade Tempo
+
+You can upgrade a Tempo installation to the next version. Any release has the potential to include breaking changes, so test upgrades in a non-production environment before rolling them to production.
+
+<Note>
+  This guide applies to on-premise installations. It does not apply to Grafana Cloud, which manages upgrades automatically.
+</Note>
+
+<Tip>
+  Check your current configuration options at any time using the [status API endpoint](https://grafana.com/docs/tempo/latest/api_docs/#status):
+  ```bash
+  curl http://localhost:3200/api/status/config
+  ```
+</Tip>
+
+## General upgrade procedure
+
+<Steps>
+  <Step title="Check the release notes">
+    Review the [Tempo release notes](https://grafana.com/docs/tempo/latest/release-notes/) and the version-specific sections below for breaking changes that affect your configuration or deployment manifests.
+  </Step>
+  <Step title="Back up your configuration">
+    Save a copy of your current `config.yaml` (and per-tenant overrides file, if you use one) before making any changes.
+
+    ```bash
+    cp /etc/tempo/config.yaml /etc/tempo/config.yaml.bak
+    ```
+  </Step>
+  <Step title="Update the Tempo image or binary">
+    <Tabs>
+      <Tab title="Docker Compose">
+        Update the image tag in your `docker-compose.yaml`:
+
+        ```yaml
+        services:
+          tempo:
+            image: grafana/tempo:3.0.0  # update to the target version
+        ```
+
+        Then pull and restart:
+
+        ```bash
+        docker compose pull tempo
+        docker compose up -d tempo
+        ```
+      </Tab>
+      <Tab title="Kubernetes / Helm">
+        Update the chart version or image tag in your Helm values:
+
+        ```bash
+        helm repo update
+        helm upgrade tempo grafana/tempo \
+          --namespace tracing \
+          --values values.yaml \
+          --set tempo.image.tag=3.0.0
+        ```
+      </Tab>
+      <Tab title="Binary">
+        Download the new binary from the [Tempo releases page](https://github.com/grafana/tempo/releases) and replace the existing binary:
+
+        ```bash
+        curl -Lo tempo https://github.com/grafana/tempo/releases/download/v3.0.0/tempo_linux_amd64
+        chmod +x tempo
+        sudo mv tempo /usr/local/bin/tempo
+        ```
+
+        Then restart the Tempo process.
+      </Tab>
+    </Tabs>
+  </Step>
+  <Step title="Verify Tempo is ready">
+    After the restart, confirm Tempo is healthy:
+
+    ```bash
+    curl http://localhost:3200/ready
+    # ready
+    ```
+
+    Check the running version:
+
+    ```bash
+    curl http://localhost:3200/api/status/buildinfo
+    ```
+  </Step>
+  <Step title="Monitor for errors">
+    Watch the logs for configuration errors or warnings:
+
+    ```bash
+    # Docker
+    docker compose logs -f tempo
+
+    # Kubernetes
+    kubectl -n tracing logs -f deployment/tempo
+    ```
+  </Step>
+</Steps>
+
+## Rollback procedure
+
+If the upgrade causes problems, roll back to the previous version.
+
+<Warning>
+  There is **no supported downgrade path from Tempo 3.0 to 2.x**. Once you upgrade to 3.0 and trace data is written in the new format, downgrading is not possible. Test thoroughly before upgrading production to 3.0.
+</Warning>
+
+For versions other than 3.0, the rollback procedure is:
+
+<Steps>
+  <Step title="Stop the new Tempo process" />
+  <Step title="Restore the previous binary or image tag" />
+  <Step title="Restore the backed-up configuration">
+    ```bash
+    cp /etc/tempo/config.yaml.bak /etc/tempo/config.yaml
+    ```
+  </Step>
+  <Step title="Restart Tempo and verify readiness">
+    ```bash
+    curl http://localhost:3200/ready
+    ```
+  </Step>
+</Steps>
+
+---
+
+## Version-specific upgrade notes
+
+<AccordionGroup>
+
+  <Accordion title="Upgrade to Tempo 3.0">
+    Tempo 3.0 includes significant architectural changes. Read this section carefully before upgrading.
+
+    ### Breaking changes summary
+
+    - **Kafka required**: A Kafka-compatible system is now required for all deployment modes. Distributors write to Kafka instead of directly to ingesters.
+    - **Scalable monolithic mode (SSB) removed**: The `scalable-single-binary` target is no longer available.
+    - **New components**: Block-builders and live-stores replace ingesters. The `compactor` target has been removed; compaction is now handled by `backend-scheduler` and `backend-worker`.
+    - **Configuration changes**: Remove `ingester` configuration blocks and add `ingest` (Kafka) configuration. Update `ingester_client` references to `live_store_client`.
+    - **No downgrade path**: There is no supported downgrade path from 3.0 to 2.x.
+    - **Deployment manifests**: Update Helm charts, Tanka, and other deployment manifests to include the new components and Kafka infrastructure.
+
+    ### Legacy overrides are rejected
+
+    Tempo 3.0 refuses to start if it detects legacy (flat, unscoped) overrides in the main configuration or the per-tenant overrides file.
+
+    **Option 1: Migrate to the scoped format (recommended)**
+
+    Convert from the flat format to the scoped `defaults` format:
+
+    ```yaml
+    # Before (legacy flat format — rejected by Tempo 3.0)
+    overrides:
+      ingestion_rate_limit_bytes: 20000000
+      ingestion_burst_size_bytes: 20000000
+      max_bytes_per_trace: 30000000
+      max_traces_per_user: 100000
+    ```
+
+    ```yaml
+    # After (scoped format — required by Tempo 3.0)
+    overrides:
+      defaults:
+        ingestion:
+          rate_limit_bytes: 20000000
+          burst_size_bytes: 20000000
+          max_traces_per_user: 100000
+        global:
+          max_bytes_per_trace: 30000000
+    ```
+
+    You can automate the migration using the Tempo CLI:
+
+    ```bash
+    tempo-cli migrate overrides-config --config.file=/etc/tempo/config.yaml
+    ```
+
+    **Option 2: Temporarily opt back in (escape hatch)**
+
+    ```yaml
+    overrides:
+      enable_legacy_overrides: true
+    ```
+
+    Or via CLI flag: `--config.enable-legacy-overrides=true`
+
+    <Warning>
+      Legacy overrides support is a temporary escape hatch and will be removed in a future release. Migrate to the scoped format as soon as possible.
+    </Warning>
+
+    ### `mem-ballast-size-mbs` flag removed
+
+    The `-mem-ballast-size-mbs` command-line flag has been removed. Go 1.19+ uses `GOMEMLIMIT` instead.
+
+    Remove this flag from your deployment scripts, Helm values, or Tanka/Jsonnet configurations. Tempo fails to start with an unrecognized flag error if this flag is present.
+
+    ### Metrics-generator configuration changes
+
+    The metrics-generator gRPC endpoint and push path have been removed. The metrics-generator now consumes directly from Kafka.
+
+    If your configuration includes a top-level `metrics_generator_client` block, you can safely remove it.
+
+    ### Block configuration centralized to `storage.trace.block`
+
+    Block and WAL configuration for `block_builder` and `live_store` is now always sourced from `storage.trace.block`. Per-module block config fields have been removed.
+
+    ```yaml
+    # Before
+    block_builder:
+      block:
+        version: "vParquet5"
+        parquet_dedicated_columns:
+          - { scope: resource, name: service.name, type: string }
+
+    # After
+    storage:
+      trace:
+        block:
+          version: "vParquet5"
+          parquet_dedicated_columns:
+            - { scope: resource, name: service.name, type: string }
+    ```
+
+    ### Live-store flush defaults updated
+
+    | Setting | Previous default | New default |
+    |---------|-----------------|-------------|
+    | `live_store.flush_check_period` | `10s` | `5s` |
+    | `live_store.max_block_duration` | `30m` | `1m` |
+
+    If you explicitly set these values in your configuration, no action is needed.
+  </Accordion>
+
+  <Accordion title="Upgrade to Tempo 2.10">
+    ### Busybox removed from Tempo image
+
+    The Tempo container image no longer includes busybox. The image switched from `gcr.io/distroless/static-debian12:debug` to `gcr.io/distroless/static-debian12`.
+
+    You can no longer `exec` into the Tempo container with a shell. Commands like `kubectl exec -it <pod> -- sh` or `docker exec -it <container> sh` will fail.
+
+    Alternatives:
+    - Kubernetes ephemeral debug containers (`kubectl debug`)
+    - Docker Desktop or other tools that support shell injection for distroless images
+
+    If you have init containers or scripts that run shell commands inside the Tempo image, update them to use a separate `busybox:latest` image.
+
+    ### vParquet2 removed
+
+    vParquet2 encoding has been completely removed. Tempo 2.10 cannot read vParquet2 blocks.
+
+    If your storage configuration explicitly specifies vParquet2, upgrade to Tempo 2.9 first, change to vParquet3 or higher, wait for all vParquet2 blocks to expire and be deleted, then upgrade to 2.10.
+
+    ### vParquet3 deprecated
+
+    vParquet3 is deprecated and will be removed in Tempo 3.0. Migrate to vParquet4 or vParquet5.
+
+    ### Default search result limit changed
+
+    `query_frontend.search.max_result_limit` changed from `0` (unlimited) to `262144` (256 × 1024). Search requests with a `limit` parameter exceeding this value now return a `400` error.
+
+    To use a higher maximum:
+
+    ```yaml
+    query_frontend:
+      search:
+        max_result_limit: 500000
+    ```
+
+    ### Breaking changes
+
+    - **Tenant ID validation**: Tempo now validates tenant IDs. Valid tenant IDs may only contain alphanumeric characters and `!`, `-`, `_`, `.`, `*`, `'`, `(`, `)`, with a maximum length of 150 characters. Requests with invalid IDs return an error.
+    - **`SearchTagsV2WithRange` API change**: The Go client function signature changed. Pass empty strings for the new `scope` and `query` parameters to maintain existing behavior.
+  </Accordion>
+
+  <Accordion title="Upgrade to Tempo 2.9">
+    ### RPM and DEB packages discontinued
+
+    Tempo no longer publishes RPM and DEB packages. Use the Docker image or binary releases instead.
+
+    ### Bucket calculation changes for TraceQL metrics
+
+    TraceQL metrics buckets are now calculated based on past data (aligning with Prometheus behavior). This may cause differences in existing dashboards and alerts that rely on TraceQL metrics bucket calculations. Review your monitoring configuration after upgrading.
+
+    ### Series label handling improvements
+
+    The `prom_labels` field has been removed from TraceQL metrics responses. This was the source of incorrect results when series labels included both strings and integers with the same textual representation. There may be brief query interruptions during rollout while components run different versions.
+  </Accordion>
+
+  <Accordion title="Upgrade to Tempo 2.8">
+    ### Default HTTP listen port changed
+
+    The default `http_listen_port` changed from `80` to `3200`.
+
+    If your deployment relies on the default port 80, add an explicit configuration:
+
+    ```yaml
+    server:
+      http_listen_port: 80
+    ```
+
+    Or update any load balancers, health checks, or service definitions that target port 80.
+
+    ### Tempo serverless removed
+
+    Tempo serverless has been removed. Remove the following configuration options if present:
+
+    ```yaml
+    # Remove these fields — they are no longer valid in 2.8+
+    querier:
+      search:
+        prefer_self: <int>
+        external_hedge_requests_at: <duration>
+        external_hedge_requests_up_to: <duration>
+        external_backend: <string>
+        google_cloud_run: <string>
+        external_endpoints: <array>
+    ```
+
+    ### Renamed configuration parameters
+
+    | Old parameter | New parameter |
+    |--------------|---------------|
+    | `max_span_attr_byte` | `max_attribute_bytes` |
+  </Accordion>
+
+  <Accordion title="Upgrade to Tempo 2.7">
+    ### OTLP receiver now binds to `localhost` by default
+
+    After this change, the OTLP receiver defaults to `localhost` instead of `0.0.0.0`. Tempo instances running in Docker or Kubernetes must set the listener address explicitly:
+
+    ```yaml
+    distributor:
+      receivers:
+        otlp:
+          protocols:
+            grpc:
+              endpoint: "0.0.0.0:4317"
+            http:
+              endpoint: "0.0.0.0:4318"
+    ```
+
+    Or, if Tempo is running with hostname `tempo` in a Docker network:
+
+    ```yaml
+            grpc:
+              endpoint: "tempo:4317"
+    ```
+
+    ### gRPC compression defaults to snappy
+
+    Starting with Tempo 2.7.1, gRPC compression between all components defaults to `snappy`. This provides a balanced approach but may increase network traffic compared to no compression. To disable:
+
+    ```yaml
+    live_store_client:
+      grpc_client_config:
+        grpc_compression: ""
+    querier:
+      frontend_worker:
+        grpc_client_config:
+          grpc_compression: ""
+    ```
+
+    ### Maximum spans per span set
+
+    A new `max_spans_per_span_set` limit defaults to `100`. Set to `0` to restore unlimited behavior:
+
+    ```yaml
+    query_frontend:
+      search:
+        max_spans_per_span_set: 0
+    ```
+  </Accordion>
+
+  <Accordion title="Upgrade to Tempo 2.6">
+    ### vParquet4 is now the default block format
+
+    vParquet4 is now the default block format for new blocks. Existing vParquet2 and vParquet3 blocks remain readable. No migration of existing data is required.
+
+    ### TraceQL metrics: local-blocks processor required
+
+    To use TraceQL metrics queries (`{ } | rate()`), you must enable the `local-blocks` processor:
+
+    ```yaml
+    overrides:
+      defaults:
+        metrics_generator:
+          processors: [local-blocks]
+    ```
+
+    For metrics queries on historical data, configure the local-blocks processor to flush to object storage:
+
+    ```yaml
+    metrics_generator:
+      processor:
+        local_blocks:
+          flush_to_storage: true
+    ```
+
+    ### `tempo-query` is now a standalone server
+
+    With Tempo 2.6.1, `tempo-query` is no longer a Jaeger gRPC plugin. It is now a standalone server that serves a gRPC API for Jaeger on `0.0.0.0:7777` by default.
+  </Accordion>
+
+  <Accordion title="Upgrade to Tempo 2.5">
+    ### Docker image runs as UID 10001
+
+    The Tempo process in the official Docker image now runs as UID `10001` (previously `root`). The ownership of `/var/tempo` changed from `root:root` to `tempo:tempo` (UID/GID `10001`).
+
+    Components that maintain files on disk (ingesters, metrics-generators) may fail to start without intervention. Run a `chown` init container to fix permissions:
+
+    ```yaml
+    # Kubernetes init container example
+    initContainers:
+      - name: chown-data
+        image: busybox:latest
+        command: ["chown", "-R", "10001:10001", "/var/tempo"]
+        volumeMounts:
+          - name: data
+            mountPath: /var/tempo
+    ```
+
+    <Note>
+      This change does not affect users of the official Helm chart, which already sets the correct security context.
+    </Note>
+
+    ### vParquet(1) format removed
+
+    The original vParquet format has been removed from Tempo 2.5. Direct upgrades from Tempo 2.1 to 2.5 are not possible. Upgrade to an intermediate version (2.2, 2.3, or 2.4) and wait for vParquet(1) blocks to expire before upgrading to 2.5.
+  </Accordion>
+
+  <Accordion title="Upgrade from Tempo 1.5 to 2.0">
+    Tempo 2.0 is a major milestone with breaking changes. There is no downgrade path after upgrading to 2.0.
+
+    ### Resource requirements increased
+
+    Tempo 2.0 requires at least 1.5× more CPU and memory than 1.5 due to the Parquet storage format. Review and update resource allocations before upgrading.
+
+    ### TraceQL requires Grafana 9.3.2+
+
+    TraceQL is enabled by default in Tempo 2.0. The query editor requires Grafana 9.3.2 or later and the `traceqlEditor` feature flag in Grafana 9.3.x.
+
+    ### Renamed configuration parameters
+
+    Key renamed parameters in the `compactor`:
+
+    | Old | New |
+    |----|-----|
+    | `compaction.chunk_size_bytes` | `compaction.v2_in_buffer_bytes` |
+    | `compaction.flush_size_bytes` | `compaction.v2_out_buffer_bytes` |
+    | `compaction.iterator_buffer_size` | `compaction.v2_prefetch_traces_count` |
+
+    Key renamed parameters in `storage`:
+
+    | Old | New |
+    |----|-----|
+    | `wal.encoding` | `wal.v2_encoding` |
+    | `block.index_downsample_bytes` | `block.v2_index_downsample_bytes` |
+    | `block.encoding` | `block.v2_encoding` |
+    | `block.row_group_size_bytes` | `block.parquet_row_group_size_bytes` |
+
+    Azure Storage configuration now uses snake_case (`storage_account_name`) instead of kebab-case (`storage-account-name`).
+  </Accordion>
+
+</AccordionGroup>
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Configuration reference" icon="sliders" href="/setup/configuration">
+    Review all configuration options to update your config for the new version.
+  </Card>
+  <Card title="Deploy Tempo (monolithic mode)" icon="box" href="/setup/deploy-monolithic">
+    Deploy or redeploy Tempo in monolithic mode.
+  </Card>
+</CardGroup>

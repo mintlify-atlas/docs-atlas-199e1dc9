@@ -1,0 +1,364 @@
+---
+title: "Deploy Tempo on Kubernetes"
+description: "Learn how to deploy Grafana Tempo on Kubernetes using Helm charts, Tanka/Jsonnet, or the Tempo Operator. Covers both monolithic and microservices deployment modes with object storage configuration for S3, GCS, and Azure."
+---
+
+# Deploy Tempo on Kubernetes
+
+Kubernetes manages distributed deployments and provides orchestration for containerized applications. Tempo supports several deployment methods on Kubernetes to match different operational requirements and team preferences.
+
+<Info>
+  Tempo v3.0 requires a Kafka-compatible message queue (Apache Kafka, Redpanda, or WarpStream) for all deployment modes, including monolithic deployments on Kubernetes. Plan to include Kafka infrastructure in your cluster.
+</Info>
+
+## Deployment options
+
+<CardGroup cols={2}>
+  <Card title="Helm charts" icon="package" href="#deploy-with-helm">
+    Package manager approach. Two charts: `tempo` (monolithic) and `tempo-distributed` (microservices). The recommended starting point for most teams.
+  </Card>
+  <Card title="Tempo Operator" icon="wrench" href="#tempo-operator">
+    Kubernetes-native operator that manages Tempo via a `TempoStack` custom resource. Best for teams already using Kubernetes operators.
+  </Card>
+  <Card title="Tanka / Jsonnet" icon="code" href="#tanka-jsonnet">
+    Configuration management with Jsonnet templating. Equivalent to Helm but preferred by teams already using Tanka.
+  </Card>
+  <Card title="Kubernetes manifests" icon="file-text" href="#kubernetes-manifests">
+    Raw YAML manifests compiled from Tanka/Jsonnet. Available in the Tempo repository.
+  </Card>
+</CardGroup>
+
+<Note>
+  Grafana Tempo does not include an authentication layer. Run an authenticating reverse proxy (for example, nginx) in front of Tempo to prevent unauthorized access.
+</Note>
+
+## Monolithic vs microservices mode
+
+<Tabs>
+  <Tab title="Monolithic mode">
+    All Tempo components run in a single process. Suitable for:
+
+    - Development and testing on Kubernetes
+    - Small-scale deployments with predictable, modest trace volume
+    - Simplest operational model — one Deployment to manage
+
+    Use the [`tempo` Helm chart](https://github.com/grafana/helm-charts/tree/main/charts/tempo) for monolithic deployments.
+
+    <Warning>
+      Monolithic mode is not recommended for production Kubernetes deployments at scale. When trace volume increases significantly, resource contention inside the single process can lead to OOM errors and data loss.
+    </Warning>
+  </Tab>
+  <Tab title="Microservices mode">
+    Each Tempo component runs as a separate Deployment or StatefulSet. Suitable for:
+
+    - Production deployments with high trace volume
+    - Multi-tenant environments
+    - Horizontal scaling of individual components (more queriers, more block-builders, etc.)
+    - High availability across availability zones
+
+    Use the [`tempo-distributed` Helm chart](https://github.com/grafana-community/helm-charts/tree/main/charts/tempo-distributed) for microservices deployments.
+
+    Microservices mode has higher operational complexity and TCO compared to monolithic mode. It is the default for Grafana Enterprise Traces.
+  </Tab>
+</Tabs>
+
+## Deploy with Helm
+
+Tempo provides two primary Helm charts:
+
+| Chart | Mode | Repository |
+|-------|------|------------|
+| `tempo` | Monolithic | `grafana/helm-charts` |
+| `tempo-distributed` | Microservices | `grafana-community/helm-charts` |
+
+### Install the Helm repository
+
+```bash
+helm repo add grafana https://grafana.github.io/helm-charts
+helm repo update
+```
+
+### Deploy in monolithic mode
+
+<Steps>
+  <Step title="Create a values file">
+    Create `values-monolithic.yaml` to configure storage and Kafka:
+
+    ```yaml
+    tempo:
+      storage:
+        trace:
+          backend: s3
+          s3:
+            bucket: my-tempo-bucket
+            endpoint: s3.us-east-1.amazonaws.com
+            region: us-east-1
+            access_key: ""   # use IAM roles or a secret reference in production
+            secret_key: ""
+          wal:
+            path: /var/tempo/wal
+
+      # Kafka is required in Tempo 3.0
+      extraArgs:
+        - "--config.expand-env=true"
+
+    persistence:
+      enabled: true
+      size: 10Gi
+    ```
+  </Step>
+  <Step title="Install the chart">
+    ```bash
+    helm install tempo grafana/tempo \
+      --namespace tracing \
+      --create-namespace \
+      --values values-monolithic.yaml
+    ```
+  </Step>
+  <Step title="Verify the deployment">
+    ```bash
+    kubectl -n tracing get pods
+    kubectl -n tracing port-forward svc/tempo 3200:3200
+    curl http://localhost:3200/ready
+    ```
+  </Step>
+</Steps>
+
+### Deploy in microservices mode
+
+<Steps>
+  <Step title="Add the community chart repository">
+    ```bash
+    helm repo add grafana-community https://grafana-community.github.io/helm-charts
+    helm repo update
+    ```
+  </Step>
+  <Step title="Create a values file for microservices">
+    Create `values-distributed.yaml`:
+
+    ```yaml
+    storage:
+      trace:
+        backend: s3
+        s3:
+          bucket: my-tempo-bucket
+          endpoint: s3.us-east-1.amazonaws.com
+          region: us-east-1
+
+    # Configure Kafka (required in Tempo 3.0)
+    # Provide your Kafka endpoint here
+
+    # Scale individual components as needed
+    distributor:
+      replicas: 2
+
+    querier:
+      replicas: 3
+
+    queryFrontend:
+      replicas: 2
+    ```
+  </Step>
+  <Step title="Install the tempo-distributed chart">
+    ```bash
+    helm install tempo grafana-community/tempo-distributed \
+      --namespace tracing \
+      --create-namespace \
+      --values values-distributed.yaml
+    ```
+
+    For full documentation on the `tempo-distributed` chart, refer to the [Get started with Grafana Tempo using Helm](https://grafana.com/docs/helm-charts/tempo-distributed/next/get-started-helm-charts) guide.
+  </Step>
+  <Step title="Verify all pods are running">
+    ```bash
+    kubectl -n tracing get pods
+    ```
+
+    You should see separate pods for each component: `distributor`, `querier`, `query-frontend`, `block-builder`, `live-store`, `backend-scheduler`, and `backend-worker`.
+  </Step>
+</Steps>
+
+## Object storage configuration
+
+Object storage is required for all production Tempo deployments. Configure the backend that matches your cloud provider.
+
+<Tabs>
+  <Tab title="AWS S3">
+    ```yaml
+    storage:
+      trace:
+        backend: s3
+        s3:
+          bucket: my-tempo-traces
+          endpoint: s3.us-east-1.amazonaws.com
+          region: us-east-1
+          # For production, use IAM roles instead of static credentials.
+          # Set access_key and secret_key only for development or MinIO.
+          access_key: ${AWS_ACCESS_KEY_ID}
+          secret_key: ${AWS_SECRET_ACCESS_KEY}
+          # Enable dual-stack endpoints for IPv6 clusters
+          # enable_dual_stack: true
+          # Hedge requests to reduce long-tail read latency
+          hedge_requests_at: 500ms
+          hedge_requests_up_to: 2
+        wal:
+          path: /var/tempo/wal
+    ```
+
+    For IAM-based authentication (recommended in production), attach the following policy to your node's instance role or pod service account:
+
+    ```json
+    {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": [
+            "s3:PutObject",
+            "s3:GetObject",
+            "s3:ListBucket",
+            "s3:DeleteObject"
+          ],
+          "Resource": [
+            "arn:aws:s3:::my-tempo-traces",
+            "arn:aws:s3:::my-tempo-traces/*"
+          ]
+        }
+      ]
+    }
+    ```
+  </Tab>
+  <Tab title="Google Cloud Storage">
+    ```yaml
+    storage:
+      trace:
+        backend: gcs
+        gcs:
+          bucket_name: my-tempo-traces
+          # Optional prefix to namespace objects within a shared bucket
+          # prefix: tempo/
+          # Hedge requests to reduce long-tail read latency
+          hedge_requests_at: 500ms
+          hedge_requests_up_to: 2
+        wal:
+          path: /var/tempo/wal
+    ```
+
+    GCS authentication uses Application Default Credentials. In GKE, use Workload Identity to bind a Kubernetes service account to a GCP service account that has `roles/storage.objectAdmin` on the bucket.
+  </Tab>
+  <Tab title="Azure Blob Storage">
+    ```yaml
+    storage:
+      trace:
+        backend: azure
+        azure:
+          container_name: tempo
+          storage_account_name: ${AZURE_STORAGE_ACCOUNT}
+          storage_account_key: ${AZURE_STORAGE_KEY}
+          # Use managed identity instead of keys in production
+          # use_managed_identity: true
+          # For Azure Workload Identity:
+          # use_federated_token: true
+          hedge_requests_at: 500ms
+          hedge_requests_up_to: 2
+        wal:
+          path: /var/tempo/wal
+    ```
+  </Tab>
+</Tabs>
+
+## Horizontal scaling tips
+
+In microservices mode, each component scales independently. The following components are most commonly scaled horizontally:
+
+**Distributors** — scale based on ingestion rate. Distributors are stateless and can be scaled up freely.
+
+```yaml
+distributor:
+  replicas: 3
+```
+
+**Queriers** — scale based on query concurrency. More queriers process more parallel query jobs from the query-frontend.
+
+```yaml
+querier:
+  replicas: 5
+```
+
+**Block-builders** — scale based on Kafka partition count. Each block-builder consumes one or more Kafka partitions. The number of block-builders should not exceed the number of partitions.
+
+```yaml
+blockBuilder:
+  replicas: 4
+```
+
+**Live-stores** — scale for query availability and to reduce per-instance memory usage.
+
+```yaml
+liveStore:
+  replicas: 3
+```
+
+<Tip>
+  Set Kubernetes resource requests and limits for each component based on your trace volume. The block-builder and live-store are the most memory-intensive components. Start with at least 2 GiB memory per live-store replica.
+</Tip>
+
+## Tempo Operator
+
+The Tempo Operator reconciles a `TempoStack` custom resource to deploy and manage a Tempo microservices installation. It is available in the [grafana/tempo-operator](https://github.com/grafana/tempo-operator) repository.
+
+```bash
+# Install the operator via OLM (OpenShift) or directly
+kubectl apply -f https://github.com/grafana/tempo-operator/releases/latest/download/tempo-operator.yaml
+```
+
+Then create a `TempoStack` resource:
+
+```yaml
+apiVersion: tempo.grafana.com/v1alpha1
+kind: TempoStack
+metadata:
+  name: simplest
+  namespace: tracing
+spec:
+  storage:
+    secret:
+      name: tempo-storage-secret
+      type: s3
+  storageSize: 20Gi
+  resources:
+    total:
+      limits:
+        memory: 2Gi
+        cpu: "2"
+```
+
+Refer to the [operator documentation](https://github.com/grafana/tempo-operator) for the full `TempoStack` API reference.
+
+## Tanka / Jsonnet
+
+Jsonnet files for deploying Tempo with Tanka are available in the Tempo repository:
+
+- [Monolithic mode](https://github.com/grafana/tempo/tree/main/operations/jsonnet/single-binary)
+- [Microservices mode](https://github.com/grafana/tempo/tree/main/operations/jsonnet/microservices)
+
+Example installations using the official Jsonnet files are in the [example/tk](https://github.com/grafana/tempo/tree/main/example/tk) directory.
+
+<Note>
+  The Tanka and Helm examples are equivalent in the components they deploy. Choose the method that fits your team's configuration management workflow.
+</Note>
+
+## Kubernetes manifests
+
+Pre-compiled Kubernetes YAML manifests (generated from the Tanka/Jsonnet source) are available in [operations/jsonnet-compiled](https://github.com/grafana/tempo/tree/main/operations/jsonnet-compiled). These can be applied directly with `kubectl apply`.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Configuration reference" icon="sliders" href="/setup/configuration">
+    Explore all Tempo configuration options: storage, ingest, overrides, query limits, and more.
+  </Card>
+  <Card title="Upgrade Tempo" icon="arrow-up-circle" href="/setup/upgrade">
+    Learn how to upgrade Tempo between versions and handle breaking changes.
+  </Card>
+</CardGroup>

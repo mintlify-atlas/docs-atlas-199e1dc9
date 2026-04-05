@@ -1,0 +1,376 @@
+---
+title: TraceQL metrics queries
+description: Generate time-series metrics from traces using TraceQL metrics functions like rate(), count_over_time(), quantile_over_time(), and histogram_over_time().
+keywords: [traceql, metrics, rate, histogram, quantile, tempo]
+---
+
+# TraceQL metrics queries
+
+TraceQL metrics is a feature in Grafana Tempo that generates time-series metrics directly from traces. Metric queries extend any TraceQL span selector by applying an aggregation function over a time interval.
+
+This is similar to how LogQL metric queries create metrics from logs — traces become a data source for operational dashboards without requiring a separate metrics pipeline.
+
+<CardGroup cols={2}>
+  <Card title="Rate and count" icon="chart-bar">
+    Measure request throughput using `rate()` and `count_over_time()`.
+  </Card>
+  <Card title="Durations and percentiles" icon="gauge">
+    Track latency distributions with `quantile_over_time()` and `histogram_over_time()`.
+  </Card>
+  <Card title="Aggregation functions" icon="sigma">
+    Compute min, max, sum, and average over any numeric span attribute.
+  </Card>
+  <Card title="Exemplars" icon="magnifying-glass">
+    Navigate from a metric spike directly to the trace that caused it.
+  </Card>
+</CardGroup>
+
+## What are TraceQL metrics?
+
+TraceQL metrics can answer operational questions that are difficult to answer with standard trace queries:
+
+- How many database calls downstream of your application are occurring per second?
+- What services beneath a given endpoint are failing?
+- What is the p99 latency for a specific operation, broken down by HTTP route?
+
+Every TraceQL metrics query has this form:
+
+```
+{span selector} | metrics_function() [by(attribute)] [with(hints)]
+```
+
+The span selector filters spans using standard TraceQL syntax. The metrics function aggregates those spans into a time-series over the query time range.
+
+<Note>
+TraceQL metrics require Grafana 10.4 or later (or Grafana Cloud) and a Tempo deployment with TraceQL metrics enabled. Refer to [Configure TraceQL metrics](https://grafana.com/docs/tempo/latest/operations/traceql-metrics/) for setup details.
+</Note>
+
+## RED metrics with TraceQL
+
+The RED method describes three types of metrics for measuring service health:
+
+- **Rate** — the number of requests per second
+- **Errors** — the number of requests that are failing
+- **Duration** — the time those requests take
+
+TraceQL metrics queries map directly to RED:
+
+```traceql
+// Rate: spans per second for a service
+{ resource.service.name = "checkout" } | rate()
+
+// Errors: error rate per service
+{ span:status = error } | rate() by(resource.service.name)
+
+// Duration: p99 latency per endpoint
+{ resource.service.name = "checkout" } | quantile_over_time(span:duration, .99) by(span:name)
+```
+
+## Grouping with `by()`
+
+All metrics functions support an optional `by()` clause that splits results into separate time series per unique attribute value combination.
+
+Without `by()`:
+
+```traceql
+// Single series: total error rate across all services
+{ span:status = error } | rate()
+```
+
+With `by()`:
+
+```traceql
+// One series per service: error rate broken down by service
+{ span:status = error } | rate() by(resource.service.name)
+
+// Two grouping dimensions: error rate by service and HTTP route
+{ span:status = error } | rate() by(resource.service.name, span.http.route)
+```
+
+## Exemplars
+
+Exemplars attach a specific trace ID to individual data points in a time-series, letting you jump from a metric spike directly to a representative trace.
+
+Enable exemplars with the `exemplars=true` hint:
+
+```traceql
+{ span:name = "GET /:endpoint" } | quantile_over_time(span:duration, .99) by(span.http.target) with(exemplars=true)
+```
+
+You can also configure the maximum number of exemplars globally in the Tempo `query_frontend.metrics.max_exemplars` configuration parameter.
+
+## Available functions
+
+### `rate()`
+
+Calculates the number of matching spans per second over the query time range.
+
+```traceql
+// Total span rate across all spans
+{} | rate()
+
+// Error rate per service
+{ span:status = error } | rate() by(resource.service.name)
+
+// Error rate for a specific service, broken down by HTTP route
+{ resource.service.name = "foo" && span:status = error } | rate() by(span.http.route)
+```
+
+`rate()` is equivalent to span-generated metrics from the span metrics processor, but computed on-demand from raw trace data.
+
+---
+
+### `count_over_time()`
+
+Counts the number of matching spans per time step. The time step is controlled by the `step` parameter.
+
+```traceql
+// Count of spans per time step, grouped by HTTP status code
+{ span:name = "GET /:endpoint" } | count_over_time() by(span.http.status_code)
+
+// Exclude zero-count time steps
+{} | count_over_time() by(span:name) != 0
+```
+
+The `step` parameter defines the resolution of the returned time-series (e.g., `15s` returns one data point every 15 seconds). Grafana sets this automatically based on the time range, or you can specify it in the **Metrics options** panel in Explore.
+
+---
+
+### `sum_over_time()`
+
+Sums a numeric attribute value across all matching spans per time step.
+
+```traceql
+// Total bytes transferred per time step
+{} | sum_over_time(span.http.response.size)
+
+// Total bytes per service
+{} | sum_over_time(span.http.response.size) by(resource.service.name)
+```
+
+---
+
+### `min_over_time()`
+
+Returns the minimum value of a numeric attribute across all matching spans per time step.
+
+```traceql
+// Minimum span duration per HTTP target
+{ span:name = "GET /:endpoint" } | min_over_time(span:duration) by(span.http.target)
+
+// Minimum HTTP status code
+{ span:name = "GET /:endpoint" } | min_over_time(span.http.status_code)
+```
+
+---
+
+### `max_over_time()`
+
+Returns the maximum value of a numeric attribute across all matching spans per time step.
+
+```traceql
+// Maximum duration per HTTP target
+{ span:name = "GET /:endpoint" } | max_over_time(span:duration) by(span.http.target)
+
+// Maximum response size
+{ span:name = "GET /:endpoint" } | max_over_time(span.http.response.size)
+```
+
+---
+
+### `avg_over_time()`
+
+Returns the average value of a numeric attribute across all matching spans per time step.
+
+```traceql
+// Average span duration per HTTP status code
+{ span:name = "GET /:endpoint" } | avg_over_time(span:duration) by(span.http.status_code)
+
+// Average response size
+{ span:name = "GET /:endpoint" } | avg_over_time(span.http.response.size)
+
+// Filter: only show endpoints where avg duration exceeds 1s
+{ span:name = "GET /:endpoint" } | avg_over_time(span:duration) > 1s
+```
+
+---
+
+### `quantile_over_time()`
+
+Computes one or more quantiles of a numeric attribute over time. You can specify multiple quantile values in a single query.
+
+```traceql
+// p99, p90, and p50 latency for an endpoint
+{ span:name = "GET /:endpoint" } | quantile_over_time(span:duration, .99, .9, .5)
+
+// p99 latency broken down by HTTP target
+{ span:name = "GET /:endpoint" } | quantile_over_time(span:duration, .99) by(span.http.target)
+
+// With exemplars enabled
+{ span:name = "GET /:endpoint" } | quantile_over_time(span:duration, .99) by(span.http.target) with(exemplars=true)
+```
+
+Any numeric attribute works — not just duration:
+
+```traceql
+// 95th percentile of a custom attribute
+{ } | quantile_over_time(span.temperature, .95)
+```
+
+---
+
+### `histogram_over_time()`
+
+Evaluates the frequency distribution (histogram) of a numeric attribute over time. Values are grouped into buckets, showing how frequently values fall into each bucket per time step.
+
+```traceql
+// Duration distribution grouped by HTTP target
+{ } | histogram_over_time(span:duration) by(span.http.target)
+
+// Duration histogram for a specific service
+{ resource.service.name = "api" } | histogram_over_time(span:duration)
+```
+
+## Multi-stage pipeline: `topk()` and `bottomk()`
+
+After a metrics function, you can further filter results with `topk()` and `bottomk()`.
+
+### `topk()`
+
+Returns only the top `k` series at each data point:
+
+```traceql
+// Top 10 most active endpoints in a service
+{ resource.service.name = "foo" } | rate() by(span.http.url) | topk(10)
+
+// Top 10 services by error rate
+{ span:status = error } | rate() by(resource.service.name) | topk(10)
+```
+
+### `bottomk()`
+
+Returns only the bottom `k` series at each data point:
+
+```traceql
+// Bottom 10 least active endpoints
+{ resource.service.name = "foo" } | rate() by(span.http.url) | bottomk(10)
+```
+
+`topk` and `bottomk` are evaluated per data point, so the set of included series can change across the time range.
+
+## Comparison operators on metrics results
+
+Apply comparison operators after a metrics function to filter data points by threshold:
+
+```traceql
+// Only services with a rate above 10 spans/sec
+{} | rate() by(resource.service.name) > 10
+
+// Endpoints where average duration exceeds 1 second
+{ span:name = "GET /:endpoint" } | avg_over_time(span:duration) > 1s
+
+// Non-zero span counts only
+{} | count_over_time() by(span:name) != 0
+```
+
+You can chain comparison operators with `topk` and `bottomk` in any order:
+
+```traceql
+// Top 5 series, then filter to those above a threshold
+{} | rate() by(span.http.url) | topk(5) > 10
+
+// Filter first, then select top results from what remains
+{} | rate() by(span.http.url) > 0 | topk(5)
+```
+
+## Data sampling
+
+For large datasets, sampling lets you trade accuracy for speed. Four sampling methods are available:
+
+<Tabs>
+  <Tab title="Dynamic sampling">
+    Automatically determines the optimal strategy based on query selectivity and data volume:
+
+    ```traceql
+    { resource.service.name = "frontend" } | rate() with(sample=true)
+    ```
+  </Tab>
+  <Tab title="Fixed span sampling">
+    Samples a fixed percentage of spans:
+
+    ```traceql
+    { span:status = error } | count_over_time() with(span_sample=0.1)
+    ```
+  </Tab>
+  <Tab title="Fixed trace sampling">
+    Samples a fixed percentage of complete traces:
+
+    ```traceql
+    { } | count_over_time() by(resource.service.name) with(trace_sample=0.05)
+    ```
+  </Tab>
+  <Tab title="Combined sampling and topk">
+    Sampling hints combine with other pipeline stages:
+
+    ```traceql
+    {} | count_over_time() by(span:name) | topk(10) >= 5 with(sample=0.1)
+    ```
+  </Tab>
+</Tabs>
+
+<Note>
+Sampling hints only apply to metrics queries (those using functions like `rate()`, `count_over_time()`, etc.). They have no effect on standard TraceQL selection queries.
+</Note>
+
+## The `compare` function
+
+The `compare` function splits spans into a **selection** group and a **baseline** group, then returns time-series for all attributes to highlight differences between the two groups.
+
+```traceql
+{ resource.service.name = "a" && span.http.path = "/myapi" } | compare({span:status = error})
+```
+
+This is primarily used to power the Comparison tab in Grafana's Traces Drilldown. It shows which attributes are statistically different between failing spans and healthy spans.
+
+Parameters:
+1. **Spanset filter** (required) — which spans belong to the "selection" group (e.g., errors or slow spans). All other spans form the "baseline."
+2. **Top N** (optional, default `10`) — max number of values to return per attribute.
+3. **Start/End timestamps** (optional) — Unix nanosecond timestamps to constrain the selection window.
+
+Example output:
+
+```text
+{ __meta_type="baseline", resource.cluster="prod" } 123
+{ __meta_type="selection", resource.cluster="prod" } 456   <- significant difference
+{ __meta_type="selection", resource.cluster="dev" }  126   <- only in selection
+```
+
+## TraceQL metrics vs standard TraceQL queries
+
+| | Standard TraceQL | TraceQL metrics |
+|---|---|---|
+| Returns | Individual traces and spans | Time-series data |
+| Use in | Trace list, node graph | Grafana panels, dashboards |
+| Time range | Up to 7 days (default) | Up to 24 hours (default) |
+| API endpoint | `/api/search` | `/api/metrics/query_range` |
+| Grafana panel | Traces | Time series, histogram |
+| Grouping | `by()` in pipeline | `by()` in metrics function |
+
+## Querying the metrics API directly
+
+You can query TraceQL metrics via the HTTP API:
+
+```bash
+curl -G "http://tempo:3200/api/metrics/query_range" \
+  --data-urlencode 'query={ span:status = error } | rate() by(resource.service.name)' \
+  --data-urlencode 'start=1706000000' \
+  --data-urlencode 'end=1706003600' \
+  --data-urlencode 'step=60'
+```
+
+The response follows the Prometheus range query format with an additional `exemplars` field when exemplars are enabled.
+
+## Related resources
+
+- [TraceQL query language](/traceql/query-language) — Full syntax reference for span selectors and operators
+- [TraceQL query editor](/traceql/query-editor) — Write metrics queries in Grafana Explore

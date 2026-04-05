@@ -1,0 +1,91 @@
+---
+title: Introduction to Grafana Tempo
+description: Grafana Tempo is an open source, high-scale distributed tracing backend that stores traces in object storage and supports querying via TraceQL.
+keywords:
+  - Grafana Tempo
+  - distributed tracing
+  - traces
+  - spans
+  - observability
+---
+
+# Introduction to Grafana Tempo
+
+Grafana Tempo is an open source, high-scale distributed tracing backend. It is designed to be cost-effective, requiring only object storage (S3, GCS, or Azure Blob Storage) for long-term trace retention. Tempo integrates natively with Grafana and works with all major open source tracing protocols.
+
+## What are distributed traces?
+
+A trace represents the whole journey of a request or an action as it moves through all the nodes of a distributed system, especially containerized applications or microservices architectures. Traces are the ideal observability signal for discovering bottlenecks and interconnection issues.
+
+### Spans
+
+Traces are composed of one or more **spans**. A span is a unit of work within a trace that has:
+
+- A start time relative to the beginning of the trace
+- A duration
+- An operation name for the unit of work
+- A reference to a parent span (unless it is the root span)
+- Key/value attributes relevant to the span (for example, the HTTP method used in the request)
+- Metadata such as the service name, sub-span events, or links to other spans
+
+### Trace IDs
+
+Setting up tracing adds an identifier — a **trace ID** — to all events. The trace ID is generated when the request initiates. That same trace ID applies to every span as the request and response generate activity across the system.
+
+The trace ID lets you follow a request as it flows from node to node, service to microservice to wherever it goes in your system and back again. This is recorded and displayed as spans.
+
+### Example
+
+Consider a user signing up for a mailing list by entering an email address and clicking **Submit**. This single action creates a trace ID that is associated with every downstream interaction:
+
+1. The email address flows to a verification microservice.
+2. If the email passes the check, the database stores the address.
+3. An anonymizing microservice strips personally identifying data and adds metadata.
+4. A marketing qualifying microservice processes the request.
+
+Each of those steps is recorded as a span. Together, they form a single trace showing the full lifecycle of that request.
+
+<Note>
+Traces are never considered "complete." You can always push additional spans, even days after the initial request. When queried, Tempo finds all stored spans for a trace ID and returns them as a collated result.
+</Note>
+
+## What are traces used for?
+
+Traces help you find bottlenecks. Visualization tools like Grafana render traces as horizontal bar charts, showing how long each step in the data flow takes. This makes it straightforward to locate problem areas — often in places that logs and metrics alone would not surface.
+
+## Key features
+
+<CardGroup cols={2}>
+  <Card title="TraceQL query language" icon="magnifying-glass" href="/concepts/traceql">
+    TraceQL is a purpose-built query language for traces, inspired by PromQL and LogQL. It lets you select spans by intrinsic fields, resource attributes, span attributes, and structural relationships between spans.
+  </Card>
+  <Card title="Metrics from traces" icon="chart-line" href="https://grafana.com/docs/tempo/latest/metrics-from-traces/metrics-generator/">
+    The optional metrics-generator component derives RED metrics (rate, error, duration) and service graphs directly from ingested trace spans, without separate instrumentation.
+  </Card>
+  <Card title="Multi-protocol ingestion" icon="arrow-down-to-bracket" href="https://grafana.com/docs/tempo/latest/set-up-for-tracing/instrument-send/">
+    Tempo accepts spans in OpenTelemetry (OTLP), Jaeger, and Zipkin formats via the distributor's receiver layer, built on the OpenTelemetry Collector.
+  </Card>
+  <Card title="Grafana integration" icon="chart-bar" href="https://grafana.com/docs/grafana/latest/datasources/tempo/">
+    Grafana ships with a built-in Tempo data source. Use Grafana Explore, the TraceQL query editor, or the Traces Drilldown plugin to visualize and investigate trace data without writing queries.
+  </Card>
+  <Card title="Object storage only" icon="database" href="/concepts/architecture">
+    Tempo stores all trace data in object storage — Amazon S3, Google Cloud Storage, or Microsoft Azure Blob Storage. There is no proprietary storage engine, keeping operational cost low.
+  </Card>
+  <Card title="Horizontal scalability" icon="arrows-up-down-left-right" href="/concepts/architecture">
+    Tempo's microservices architecture lets each component scale independently. Kafka-compatible systems decouple the write and read paths, enabling high-throughput ingestion without degrading query performance.
+  </Card>
+</CardGroup>
+
+## Next steps
+
+<CardGroup cols={3}>
+  <Card title="Architecture" icon="sitemap" href="/concepts/architecture">
+    Learn how Tempo's components fit together, including the write and read paths, deployment modes, and storage design.
+  </Card>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Run Tempo locally with Docker Compose and send your first traces in minutes.
+  </Card>
+  <Card title="TraceQL" icon="code" href="/concepts/traceql">
+    Understand the TraceQL query language syntax, intrinsic fields, and attribute scopes.
+  </Card>
+</CardGroup>

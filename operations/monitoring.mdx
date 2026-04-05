@@ -1,0 +1,200 @@
+---
+title: "Monitoring Tempo"
+description: "Monitor Grafana Tempo using Prometheus metrics, Grafana dashboards, and alerting rules from the Tempo mixin."
+---
+
+# Monitoring Tempo
+
+Tempo is instrumented to expose metrics, logs, and traces about its own operation. The Tempo repository includes a [mixin](https://github.com/grafana/tempo/tree/main/operations/tempo-mixin) with Grafana dashboards, Prometheus recording rules, and alerting rules that you can use to monitor Tempo in production.
+
+## Instrumentation
+
+### Metrics
+
+Tempo is instrumented with [Prometheus metrics](https://prometheus.io/) and emits RED (Requests, Errors, Duration) metrics for most services and internal backends.
+
+Metrics are exposed at:
+
+```
+http://<tempo-address>:<tempo-http-port>/metrics
+```
+
+The default HTTP port is `3200`.
+
+#### Key metrics
+
+| Metric | Description |
+|---|---|
+| `tempo_distributor_spans_received_total` | Total number of spans received by the distributor. Should be greater than 0 shortly after the application starts. |
+| `tempo_receiver_accepted_spans` | Spans accepted by each receiver protocol (label: receiver name, e.g. `jaeger-thrift`, `otlp`). |
+| `tempo_receiver_refused_spans` | Spans refused by Tempo, usually due to rate limiting. Should be 0 unless rate limits are intentionally in place. |
+| `tempo_discarded_spans_total` | Spans discarded after being received. The `reason` label indicates why (e.g. rate limit, trace size exceeded). |
+| `tempo_distributor_attributes_truncated_total` | Number of attributes truncated due to `max_attribute_bytes` limit. |
+| `tempo_live_store_traces_created_total` | Total traces created in the live store. Should be greater than 0. |
+| `tempo_block_builder_flushed_blocks` | Blocks flushed to object storage by the block-builder. |
+| `tempo_block_builder_fetch_errors_total` | Kafka fetch errors in the block-builder. |
+| `tempodb_compaction_bytes_written_total` | Bytes written during compaction. Greater than 0 indicates the compaction worker is running. |
+| `tempodb_compaction_errors_total` | Errors encountered during compaction. |
+| `tempo_query_frontend_queries_total` | Total queries handled by the query frontend. |
+| `tempo_query_frontend_bytes_inspected_total` | Bytes read from disk and object storage by the query frontend, per tenant and operation type. |
+| `tempo_memcache_request_duration_seconds_count` | Memcached request counts, broken down by status code. Useful for monitoring cache hit rates and connection issues. |
+| `cortex_query_frontend_connected_clients` | Number of querier workers connected to the query frontend. Should be greater than 0. |
+
+#### Query frontend bytes inspected
+
+`tempo_query_frontend_bytes_inspected_total` is emitted per `tenant` and `op` labels (`traces`, `search`, `metadata`, `metrics`). Because cached responses from queriers are excluded, it reflects actual storage and network I/O:
+
+```promql
+sum by (tenant, op) (
+  rate(tempo_query_frontend_bytes_inspected_total[$__rate_interval])
+)
+```
+
+#### Monitoring Memcached error rates
+
+```promql
+sum by (status_code) (
+  rate(tempo_memcache_request_duration_seconds_count{}[$__rate_interval])
+)
+```
+
+### Logs
+
+Tempo emits logs in the `key=value` ([logfmt](https://brandur.org/logfmt)) format. Logs are structured and can be ingested into Loki or any log aggregator that supports logfmt.
+
+Example log line:
+
+```
+level=info ts=2024-08-19T16:06:25.880684385Z caller=distributor.go:767 msg=discarded spanid=c2ebe710d2e2ce7a traceid=bd63605778e3dbe935b05e6afd291006
+```
+
+### Traces
+
+Tempo uses the [OpenTelemetry SDK](https://github.com/open-telemetry/opentelemetry-go) for self-tracing. The complete read path and parts of the write path are instrumented.
+
+To enable self-tracing, set the OTLP exporter endpoint using environment variables:
+
+```bash
+# HTTP (default)
+OTEL_EXPORTER_OTLP_ENDPOINT=http://tempo:4318
+
+# Or traces-only endpoint
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://tempo:4318
+
+# Override the protocol (grpc, http/protobuf, http/json)
+OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+```
+
+## Health check endpoints
+
+| Endpoint | Description |
+|---|---|
+| `/ready` | Returns 200 when the component is ready to serve traffic. |
+| `/metrics` | Prometheus metrics. |
+| `/status` | Operational status and version information. |
+| `/status/usage-stats` | Anonymous usage report (if enabled). |
+
+## Dashboards
+
+The [Tempo mixin](https://github.com/grafana/tempo/tree/main/operations/tempo-mixin) provides four Grafana dashboards in the `yamls` folder that you can download and import into Grafana. These dashboards work best when Tempo is running in Kubernetes and metrics have `cluster` and `namespace` labels.
+
+<CardGroup cols={2}>
+  <Card title="Tempo Reads" icon="eye">
+    RED metrics for the query path: Gateway, Tempo-Query, Query-Frontend, Queriers, Live-stores, Backend, and Cache. Use this dashboard to monitor query performance and decide replica counts.
+
+    File: `tempo-reads.json`
+  </Card>
+  <Card title="Tempo Writes" icon="pencil">
+    RED metrics for the write/ingest path: Gateway, Distributors, Kafka, Block-builders, and Backend. Also shows compaction and backend-worker operations.
+
+    File: `tempo-writes.json`
+  </Card>
+  <Card title="Tempo Resources" icon="server">
+    CPU, container memory, and Go heap usage for each Tempo component. Use this to identify components approaching resource limits.
+
+    File: `tempo-resources.json`
+  </Card>
+  <Card title="Tempo Operational" icon="chart-line">
+    A comprehensive dashboard covering a broad set of metrics. Intended for advanced operators who want full visibility. Includes metrics not covered by the RED dashboards.
+
+    File: `tempo-operational.json`
+  </Card>
+</CardGroup>
+
+### Importing dashboards
+
+<Steps>
+  <Step title="Download the dashboard JSON files">
+    Download the dashboard files from the [compiled mixin directory](https://github.com/grafana/tempo/tree/main/operations/tempo-mixin-compiled) in the Tempo repository.
+  </Step>
+  <Step title="Import into Grafana">
+    In the Grafana UI, go to **Dashboards → Import** and upload each JSON file. Set the Prometheus data source to the instance scraping your Tempo metrics.
+  </Step>
+  <Step title="Verify labels">
+    The dashboards use `cluster` and `namespace` label selectors. Verify that your Prometheus scrape configuration adds these labels when scraping Tempo pods in Kubernetes.
+  </Step>
+</Steps>
+
+## Setting up monitoring with Grafana Alloy
+
+To scrape Tempo metrics with Grafana Alloy and send them to Mimir or Prometheus:
+
+<Steps>
+  <Step title="Prerequisites">
+    You need the following running in your environment:
+
+    - A Tempo instance (source of traces and metrics)
+    - Mimir or Prometheus (for storing Tempo's own metrics)
+    - Grafana (for visualization)
+  </Step>
+  <Step title="Configure a Prometheus data source in Grafana">
+    Add a Mimir or Prometheus data source to Grafana that points to the instance storing Tempo metrics.
+  </Step>
+  <Step title="Configure Grafana Alloy to scrape Tempo">
+    Update your Alloy configuration to scrape Tempo's `/metrics` endpoint and remote-write to Mimir:
+
+    ```alloy
+    prometheus.scrape "tempo" {
+      targets = [
+        { __address__ = "tempo:3200" },
+      ]
+      metrics_path = "/metrics"
+      forward_to   = [prometheus.remote_write.mimir.receiver]
+    }
+
+    prometheus.remote_write "mimir" {
+      endpoint {
+        url = "http://mimir:9009/api/v1/push"
+      }
+    }
+    ```
+  </Step>
+  <Step title="Add a Tempo data source">
+    Add a Tempo data source to Grafana and configure it to point at your Tempo query frontend endpoint.
+  </Step>
+</Steps>
+
+## Alerting rules
+
+The Rules and Alerts are available as [YAML files in the compiled mixin](https://github.com/grafana/tempo/tree/main/operations/tempo-mixin-compiled) on the Tempo repository.
+
+To configure alerting:
+
+1. Download the YAML files from the compiled mixin directory.
+2. Load them into your Prometheus or Mimir Ruler configuration.
+3. Refer to the [runbook](https://github.com/grafana/tempo/blob/main/operations/tempo-mixin/runbook.md) for remediation steps for each alert.
+
+## Backend polling
+
+Tempo maintains knowledge of the backend state by polling object storage at regular intervals. Two components perform polling:
+
+- **Backend workers** — poll the backend to discover blocks for compaction and retention.
+- **Queriers** — poll the backend to maintain the block list for query routing.
+
+Refer to the Tempo mixin runbook for metrics and tuning options related to backend polling.
+
+## Further reading
+
+- [Tempo mixin](https://github.com/grafana/tempo/tree/main/operations/tempo-mixin) — dashboards, rules, and alerts
+- [Runbook](https://github.com/grafana/tempo/blob/main/operations/tempo-mixin/runbook.md) — remediation steps for alerts
+- [Configuration reference](/setup/configuration) — full Tempo configuration reference

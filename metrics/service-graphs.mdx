@@ -1,0 +1,264 @@
+---
+title: "Service graphs"
+description: "Service graphs are automatically generated topology maps of service dependencies, built by analyzing client-server span pairs in traces and emitting Prometheus metrics for request rate, error rate, and latency."
+keywords: ["tempo", "service graphs", "service map", "topology", "RED metrics", "distributed tracing", "node graph"]
+---
+
+# Service graphs
+
+A service graph is a visual representation of the interrelationships between services in a distributed system. Service graphs are constructed by the metrics-generator or Grafana Alloy, which analyze incoming traces and derive Prometheus metrics that describe how services communicate.
+
+Service graphs help you to:
+
+- **Infer the topology of a distributed system.** As distributed systems grow, they become more complex. Service graphs map that complexity automatically from your existing trace data.
+- **Provide a high-level view of system health.** Service graphs display request rates, error rates, and latency between every pair of communicating services.
+- **Track how topology changes over time.** Distributed systems evolve constantly. Service graphs provide a historical record by storing metrics in Prometheus.
+
+## How service graphs work
+
+The service graph processor inspects traces and looks for spans with a parent-child relationship that represent a request crossing a service boundary. It uses [OpenTelemetry semantic conventions](https://github.com/open-telemetry/semantic-conventions/blob/main/docs/general/trace.md) to identify three categories of requests:
+
+<AccordionGroup>
+  <Accordion title="Direct service-to-service requests">
+    The outgoing span has `span.kind = client` and the incoming span has `span.kind = server`. This is the most common pattern for synchronous HTTP or gRPC calls between services.
+
+    ```
+    Service A (client span) ──→ Service B (server span)
+    ```
+  </Accordion>
+  <Accordion title="Messaging system requests">
+    The outgoing span has `span.kind = producer` and the incoming span has `span.kind = consumer`. Used for Kafka, RabbitMQ, and other message-broker interactions.
+
+    ```
+    Publisher (producer span) ──→ [Broker] ──→ Consumer (consumer span)
+    ```
+
+    An optional messaging system latency histogram can be enabled separately — see [Configuration](#configuration).
+  </Accordion>
+  <Accordion title="Database requests">
+    The processor looks for spans with `span.kind = client` that also carry one of `db.namespace`, `db.name`, or `db.system`. No server span is required; the database node is identified from peer attributes.
+
+    ```
+    Service A (client span, db.system=postgresql) ──→ [postgresql] (virtual node)
+    ```
+  </Accordion>
+</AccordionGroup>
+
+The processor keeps each span in an in-memory store until the matching paired span arrives or the maximum wait time (`wait: 10s` by default) elapses. When the pair is matched (or the timeout fires), the processor records the edge and removes it from the store.
+
+## Generated metrics
+
+The following metrics are exported by the service graph processor:
+
+| Metric | Type | Labels | Description |
+|---|---|---|---|
+| `traces_service_graph_request_total` | Counter | `client`, `server`, `connection_type` | Total count of requests between two nodes |
+| `traces_service_graph_request_failed_total` | Counter | `client`, `server`, `connection_type` | Total count of failed requests between two nodes |
+| `traces_service_graph_request_server_seconds` | Histogram | `client`, `server`, `connection_type` | Request duration as seen from the server |
+| `traces_service_graph_request_client_seconds` | Histogram | `client`, `server`, `connection_type` | Request duration as seen from the client |
+| `traces_service_graph_request_messaging_system_seconds` | Histogram | `client`, `server`, `connection_type` | Time between publisher and consumer (off by default) |
+| `traces_service_graph_unpaired_spans_total` | Counter | `client`, `server`, `connection_type` | Total count of spans that could not be paired |
+| `traces_service_graph_dropped_spans_total` | Counter | `client`, `server`, `connection_type` | Total count of spans dropped due to store overflow |
+
+### Labels
+
+Each metric series carries `client` and `server` labels, corresponding to the service making the request and the service receiving it:
+
+```
+traces_service_graph_request_total{client="app", server="db", connection_type="database"} 20
+```
+
+Possible values for `connection_type`:
+
+| Value | Meaning |
+|---|---|
+| _(unset)_ | Standard direct service call |
+| `virtual_node` | One side of the edge is uninstrumented |
+| `messaging_system` | Communication through a message broker |
+| `database` | Client calling a database backend |
+
+### Adding custom labels
+
+Use the `dimensions` configuration option to promote additional span attributes to metric labels:
+
+```yaml
+metrics_generator:
+  processor:
+    service_graphs:
+      dimensions:
+        - deployment.environment
+        - http.method
+```
+
+Enable the `enable_client_server_prefix` option to add separate `client_` and `server_`-prefixed labels for each dimension instead of a single shared label:
+
+```yaml
+metrics_generator:
+  processor:
+    service_graphs:
+      enable_client_server_prefix: true
+      dimensions:
+        - deployment.environment
+      # Results in labels: client_deployment_environment, server_deployment_environment
+```
+
+## Configuration
+
+```yaml
+metrics_generator:
+  processor:
+    service_graphs:
+      # Time to wait for both sides of a request pair before discarding the edge
+      wait: 10s
+
+      # Maximum number of edges held in-memory simultaneously
+      max_items: 10000
+
+      # Number of worker goroutines for processing edges
+      workers: 10
+
+      # Histogram buckets for latency measurements (seconds)
+      histogram_buckets: [0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.4, 12.8]
+
+      # Extra span/resource attributes to add as metric labels
+      dimensions: []
+
+      # Add "client_" and "server_" prefix to each additional dimension
+      enable_client_server_prefix: false
+
+      # Enable a separate histogram for messaging system latency
+      enable_messaging_system_latency_histogram: false
+
+      # Span attributes used to identify peer services for virtual nodes
+      # Searched in order — first match wins
+      peer_attributes: ["peer.service", "db.name", "db.system"]
+
+      # Add a "virtual_node" label explicitly indicating the uninstrumented side
+      enable_virtual_node_label: false
+
+      # Attributes searched (in order) to determine the database node name
+      database_name_attributes: ["db.namespace", "db.name", "db.system"]
+
+overrides:
+  defaults:
+    metrics_generator:
+      processors:
+        - service-graphs
+```
+
+### Enabling the messaging system histogram
+
+The `traces_service_graph_request_messaging_system_seconds` histogram is off by default. Enable it when you need to measure the end-to-end latency through a message broker:
+
+```yaml
+metrics_generator:
+  processor:
+    service_graphs:
+      enable_messaging_system_latency_histogram: true
+      # Consider increasing `wait` for high-latency messaging systems
+      wait: 30s
+```
+
+### Filter policies
+
+Limit which spans contribute to service graph metrics using filter policies. Policies support `strict` and `regex` match types and can target span attributes, resource attributes, and intrinsic fields (`name`, `status`, `kind`):
+
+```yaml
+metrics_generator:
+  processor:
+    service_graphs:
+      filter_policies:
+        - include:
+            match_type: regex
+            attributes:
+              - key: resource.deployment.environment
+                value: prod-.*
+        - exclude:
+            match_type: strict
+            attributes:
+              - key: kind
+                value: SPAN_KIND_INTERNAL
+```
+
+## Virtual nodes
+
+Virtual nodes represent services or systems that participate in a trace but do not produce spans — for example, an external payment gateway, a frontend browser client, or an `curl` invocation.
+
+The processor detects two kinds of virtual nodes:
+
+<Tabs>
+  <Tab title="Uninstrumented client">
+    The root span has `span.kind = server` or `consumer` with no matching client span. This indicates the request was initiated by an external system that is not instrumented.
+
+    The Tempo metrics-generator checks the configured `peer_attributes` on the server span first. If a matching attribute is found, that value is used as the client node name. Otherwise, the client node name defaults to `user`.
+
+    ```
+    [user] (virtual client) ──→ Service A (server span)
+    ```
+  </Tab>
+  <Tab title="Uninstrumented server">
+    A client span exists but its matching server span is absent. The processor looks for a peer attribute (by default `peer.service`, `db.name`, or `db.system`) and uses the first match as the virtual server node name.
+
+    ```
+    Service A (client span) ──→ [payment-gateway] (virtual server, peer.service=payment-gateway)
+    ```
+  </Tab>
+</Tabs>
+
+Enable explicit virtual node labeling with `enable_virtual_node_label: true`. This adds a `virtual_node` label to every metric series:
+
+| Label | Possible values | Description |
+|---|---|---|
+| `virtual_node` | `unset`, `client`, `server` | Explicitly indicates which side of the edge is uninstrumented |
+
+## Cardinality considerations
+
+Service graph metrics have bounded cardinality by default. The primary label dimensions are `client`, `server`, and `connection_type` — all of which derive from the service names in your traces.
+
+The main factors that increase cardinality are:
+
+- **Number of distinct service name pairs** — each unique `(client, server)` combination creates a new series.
+- **Custom dimensions** — each additional `dimensions` entry multiplies the series count by the number of distinct values that attribute takes.
+
+<Warning>
+Avoid adding high-cardinality span attributes (such as request IDs or customer IDs) as service graph dimensions. Prefer stable, low-cardinality attributes like `deployment.environment` or `http.method`.
+</Warning>
+
+The service graph processor requires access to both sides of a span pair. In a multi-instance deployment, if the client and server spans for the same trace are received by different metrics-generator instances, the processor cannot reliably match them. Run service graph metrics on a single instance or use a consistent-hashing strategy to route trace spans to the same generator instance.
+
+## Visualizing in Grafana
+
+Grafana's **Node Graph** panel can render service graph metrics directly. The Tempo data source in Grafana includes a built-in **Service Graph** view that queries the service graph metrics from your Prometheus backend and renders them as an interactive topology map.
+
+To use the service graph view:
+
+<Steps>
+  <Step title="Configure the Tempo data source">
+    In Grafana, navigate to **Connections → Data sources** and open your Tempo data source. Under **Additional settings → Service graph**, set the **Data source** to the Prometheus instance that receives the remote-written service graph metrics.
+  </Step>
+  <Step title="Open the service graph">
+    Navigate to **Explore**, select the Tempo data source, and choose the **Service graph** query type. Grafana queries `traces_service_graph_request_total` and related metrics and renders a Node Graph panel.
+  </Step>
+  <Step title="Drill into traces">
+    Click any edge in the node graph to filter traces by the selected `client`/`server` pair. Grafana issues a Tempo trace search filtered to the selected services, letting you jump from topology view to individual traces in one click.
+  </Step>
+</Steps>
+
+### Example PromQL queries
+
+Use these queries in Grafana panels or alerts against your Prometheus backend:
+
+```promql
+# Request rate between two services (requests per second)
+rate(traces_service_graph_request_total{client="frontend", server="cartservice"}[5m])
+
+# Error rate between all service pairs
+rate(traces_service_graph_request_failed_total[5m])
+  /
+rate(traces_service_graph_request_total[5m])
+
+# 99th-percentile server-side latency per service pair
+histogram_quantile(0.99,
+  rate(traces_service_graph_request_server_seconds_bucket[5m])
+)
+```

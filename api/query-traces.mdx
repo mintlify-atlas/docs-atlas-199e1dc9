@@ -1,0 +1,261 @@
+---
+title: "Query traces by ID"
+description: "Retrieve a complete trace by its trace ID using the Tempo HTTP API v1 and v2 endpoints."
+---
+
+# Query traces by ID
+
+Retrieve a complete trace from Tempo using its trace ID. The query is served by the query-frontend service in microservices mode, or the main Tempo endpoint in monolithic mode.
+
+Tempo searches across all ingested data by default. You can narrow the search to a specific time range with the `start` and `end` parameters to improve performance.
+
+## GET /api/traces/{traceID}
+
+Returns a trace in OpenTelemetry format.
+
+```
+GET /api/traces/{traceID}?start=<start>&end=<end>
+```
+
+### Parameters
+
+<ParamField path="traceID" type="string" required>
+  The trace ID as a hexadecimal string. Case-insensitive.
+</ParamField>
+
+<ParamField query="start" type="integer">
+  Unix epoch time in seconds. Along with `end`, defines a time range to search. If both `start` and `end` are provided, Tempo only searches blocks within that time range. If omitted, Tempo searches all blocks in the backend.
+</ParamField>
+
+<ParamField query="end" type="integer">
+  Unix epoch time in seconds. Along with `start`, defines a time range to search. Providing both `start` and `end` may result in the trace not being found if it falls outside the specified range.
+</ParamField>
+
+### Response
+
+By default returns OpenTelemetry JSON. Use the `Accept` header to request other formats:
+
+- `Accept: application/protobuf` — Returns OpenTelemetry proto binary format.
+
+<ResponseField name="trace" type="object">
+  The trace object containing all resource spans.
+
+  <Expandable title="properties">
+    <ResponseField name="resourceSpans" type="array">
+      Array of resource span groups.
+
+      <Expandable title="properties">
+        <ResponseField name="resource" type="object">
+          The resource associated with the spans (for example, service name and attributes).
+        </ResponseField>
+        <ResponseField name="scopeSpans" type="array">
+          Array of scope span groups, each containing spans from one instrumentation library.
+
+          <Expandable title="properties">
+            <ResponseField name="scope" type="object">
+              Instrumentation scope information (name, version, attributes).
+            </ResponseField>
+            <ResponseField name="spans" type="array">
+              Array of span objects.
+
+              <Expandable title="properties">
+                <ResponseField name="traceId" type="string">
+                  The trace ID as a base64-encoded string.
+                </ResponseField>
+                <ResponseField name="spanId" type="string">
+                  The span ID as a base64-encoded string.
+                </ResponseField>
+                <ResponseField name="name" type="string">
+                  The span name.
+                </ResponseField>
+                <ResponseField name="kind" type="string">
+                  The span kind (for example, `SPAN_KIND_SERVER`).
+                </ResponseField>
+                <ResponseField name="startTimeUnixNano" type="string">
+                  Start time in nanoseconds since Unix epoch.
+                </ResponseField>
+                <ResponseField name="endTimeUnixNano" type="string">
+                  End time in nanoseconds since Unix epoch.
+                </ResponseField>
+                <ResponseField name="attributes" type="array">
+                  Key-value span attributes.
+                </ResponseField>
+                <ResponseField name="status" type="object">
+                  Span status (code and message).
+                </ResponseField>
+              </Expandable>
+            </ResponseField>
+          </Expandable>
+        </ResponseField>
+      </Expandable>
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+### Example
+
+```bash
+curl http://localhost:3200/api/traces/5b8efff798038103d269b633813fc700 | jq
+```
+
+Example response:
+
+```json
+{
+  "trace": {
+    "resourceSpans": [
+      {
+        "resource": {
+          "attributes": [
+            {
+              "key": "service.name",
+              "value": { "stringValue": "my.service" }
+            }
+          ]
+        },
+        "scopeSpans": [
+          {
+            "scope": {
+              "name": "my.library",
+              "version": "1.0.0"
+            },
+            "spans": [
+              {
+                "traceId": "W47/95gDgQPSabYzgT/HAA==",
+                "spanId": "7uGbfsPBsQA=",
+                "name": "I am a span!",
+                "kind": "SPAN_KIND_SERVER",
+                "startTimeUnixNano": "1689969302000000000",
+                "endTimeUnixNano": "1689970000000000000",
+                "attributes": [
+                  {
+                    "key": "my.span.attr",
+                    "value": { "stringValue": "some value" }
+                  }
+                ],
+                "status": {}
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Request protobuf format:
+
+```bash
+curl -H "Accept: application/protobuf" \
+  http://localhost:3200/api/traces/5b8efff798038103d269b633813fc700 \
+  --output trace.pb
+```
+
+## GET /api/v2/traces/{traceID}
+
+The v2 endpoint is identical to v1 in its parameters and default JSON response format, but additionally supports the LLM-optimized response format.
+
+```
+GET /api/v2/traces/{traceID}?start=<start>&end=<end>
+```
+
+### Parameters
+
+<ParamField path="traceID" type="string" required>
+  The trace ID as a hexadecimal string. Case-insensitive.
+</ParamField>
+
+<ParamField query="start" type="integer">
+  Unix epoch time in seconds. Along with `end`, defines a time range to search.
+</ParamField>
+
+<ParamField query="end" type="integer">
+  Unix epoch time in seconds. Along with `start`, defines a time range to search.
+</ParamField>
+
+### Response formats
+
+Use the `Accept` header to control the response format:
+
+| Accept header | Format |
+|---|---|
+| _(default)_ | OpenTelemetry JSON |
+| `application/protobuf` | OpenTelemetry proto binary |
+| `application/vnd.grafana.llm` | Simplified JSON optimized for LLM consumption |
+
+<Warning>
+  The `application/vnd.grafana.llm` format is subject to change and should not be relied on for programmatic use.
+</Warning>
+
+### Example
+
+<CodeGroup>
+
+```bash Default JSON
+curl http://localhost:3200/api/v2/traces/5b8efff798038103d269b633813fc700 | jq
+```
+
+```bash Protobuf
+curl -H "Accept: application/protobuf" \
+  http://localhost:3200/api/v2/traces/5b8efff798038103d269b633813fc700 \
+  --output trace.pb
+```
+
+```bash LLM format
+curl -H "Accept: application/vnd.grafana.llm" \
+  http://localhost:3200/api/v2/traces/5b8efff798038103d269b633813fc700 | jq
+```
+
+</CodeGroup>
+
+## Debug endpoint
+
+The querier service exposes a lower-level debug endpoint that bypasses the query-frontend's sharding logic. This endpoint is intended for debugging purposes only and is not part of the public API.
+
+```
+GET /querier/api/traces/{traceID}?mode=xxxx&blockStart=0000&blockEnd=FFFF&start=<start>&end=<end>
+```
+
+A v2 variant is also available:
+
+```
+GET /querier/api/v2/traces/{traceID}?mode=xxxx&blockStart=0000&blockEnd=FFFF&start=<start>&end=<end>
+```
+
+### Debug parameters
+
+<ParamField query="mode" type="string" default="all">
+  Specifies where the querier should look for the trace.
+
+  - `blocks` — search only backend blocks
+  - `ingesters` — search only live stores (recent data)
+  - `all` — search both (default)
+</ParamField>
+
+<ParamField query="blockStart" type="string" default="00000000-0000-0000-0000-000000000000">
+  Block ID lower boundary (GUID format). The querier only searches blocks with IDs greater than this value.
+
+  Example: `blockStart=12345678-0000-0000-1235-000001240000`
+</ParamField>
+
+<ParamField query="blockEnd" type="string" default="FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF">
+  Block ID upper boundary (GUID format). The querier only searches blocks with IDs less than this value.
+
+  Example: `blockEnd=FFFFFFFF-FFFF-FFFF-FFFF-456787652341`
+</ParamField>
+
+<ParamField query="start" type="integer">
+  Unix epoch time in seconds. Along with `end`, constrains the block time range to search.
+</ParamField>
+
+<ParamField query="end" type="integer">
+  Unix epoch time in seconds. Along with `start`, constrains the block time range to search.
+</ParamField>
+
+## Error responses
+
+| HTTP status | Meaning |
+|---|---|
+| `404 Not Found` | No trace with the given ID was found. The trace may not exist or may have been outside the specified time range. |
+| `500 Internal Server Error` | An internal error occurred while processing the query. |

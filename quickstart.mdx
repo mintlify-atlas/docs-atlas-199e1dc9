@@ -1,80 +1,351 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+title: Quickstart
+description: Deploy Grafana Tempo locally with Docker Compose, generate traces with k6, and explore them in Grafana in minutes.
+keywords:
+  - Tempo quickstart
+  - Docker Compose
+  - getting started
+  - traces
+  - Grafana
 ---
 
-## Get started in three steps
+# Quickstart
 
-Get your documentation site running locally and make your first customization.
+This guide deploys a complete Tempo stack locally using Docker Compose. By the end, you will have Tempo running with Redpanda (Kafka-compatible), MinIO (S3-compatible object storage), Grafana Alloy (trace pipeline), and Grafana — and you will see live traces flowing through the system.
 
-### Step 1: Set up your local environment
+For production deployments, refer to the [Set up for tracing](https://grafana.com/docs/tempo/latest/set-up-for-tracing/) documentation.
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+## Prerequisites
 
-### Step 2: Deploy your changes
+- [Git](https://git-scm.com/)
+- [Docker](https://docs.docker.com/get-docker/) with the Docker Compose plugin (included in Docker Desktop)
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+<Info>
+Tempo v3.0 requires a Kafka-compatible system for its write path, even in single-binary mode. The Docker Compose example in this guide uses [Redpanda](https://redpanda.com/), a lightweight Kafka-compatible streaming platform.
+</Info>
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+## Steps
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+<Steps>
+  <Step title="Clone the Tempo repository">
+    Clone the Tempo repository and navigate to the single-binary Docker Compose example:
 
-### Step 3: Go live
+    ```bash
+    git clone https://github.com/grafana/tempo.git
+    cd tempo/example/docker-compose/single-binary
+    ```
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+    This directory contains a self-contained stack with the following services:
 
-## Next steps
+    | Service | Purpose |
+    |---|---|
+    | `tempo` | Tempo running in monolithic mode (`-target=all`) |
+    | `redpanda` | Kafka-compatible queue for the Tempo write path |
+    | `minio` | S3-compatible object storage for trace blocks |
+    | `alloy` | Grafana Alloy — collects and forwards traces to Tempo |
+    | `k6-tracing` | Generates synthetic traces continuously |
+    | `prometheus` | Scrapes metrics from Tempo's metrics-generator |
+    | `grafana` | Visualization and exploration |
+    | `vulture` | Continuously verifies trace write/read health |
+  </Step>
 
-Now that you have your docs running, explore these key features:
+  <Step title="Start the stack">
+    Start all services in detached mode:
+
+    ```bash
+    docker compose up -d
+    ```
+
+    Verify the services are running:
+
+    ```bash
+    docker compose ps
+    ```
+
+    You should see output similar to:
+
+    ```console
+    NAME                             SERVICE             STATUS    PORTS
+    single-binary-alloy-1            alloy               running   0.0.0.0:4319->4317/tcp, 0.0.0.0:12345->12345/tcp
+    single-binary-grafana-1          grafana             running   0.0.0.0:3000->3000/tcp
+    single-binary-k6-tracing-1       k6-tracing          running
+    single-binary-minio-1            minio               running   0.0.0.0:9001->9001/tcp
+    single-binary-prometheus-1       prometheus          running   0.0.0.0:9090->9090/tcp
+    single-binary-redpanda-1         redpanda            running   0.0.0.0:9092->9092/tcp
+    single-binary-redpanda-console-1 redpanda-console    running   0.0.0.0:8080->8080/tcp
+    single-binary-tempo-1            tempo               running   0.0.0.0:3200->3200/tcp, 0.0.0.0:4317-4318->4317-4318/tcp
+    single-binary-vulture-1          vulture             running
+    ```
+
+    The `docker-compose.yaml` for this example:
+
+    ```yaml
+    services:
+      tempo:
+        image: grafana/tempo:latest
+        depends_on:
+          - redpanda
+        command: "-target=all -config.file=/etc/tempo.yaml"
+        restart: always
+        volumes:
+          - ./tempo.yaml:/etc/tempo.yaml
+          - ./tempo-data:/var/tempo
+        ports:
+          - "3200:3200" # tempo
+          - "4317:4317" # Tempo OTLP gRPC
+          - "4318:4318" # Tempo OTLP HTTP
+        environment:
+          - OTEL_EXPORTER_OTLP_ENDPOINT=http://alloy:4318
+
+      minio:
+        image: minio/minio:latest
+        environment:
+          - MINIO_ACCESS_KEY=tempo
+          - MINIO_SECRET_KEY=supersecret
+        ports:
+          - "9001:9001"
+        entrypoint:
+          - sh
+          - -euc
+          - mkdir -p /data/tempo && minio server /data --console-address ':9001'
+
+      redpanda:
+        image: redpandadata/redpanda:latest
+        ports:
+          - "9092:9092"
+        command: >
+          redpanda start --overprovisioned
+          --mode=dev-container
+          --kafka-addr=PLAINTEXT://0.0.0.0:9092
+          --advertise-kafka-addr=PLAINTEXT://redpanda:9092
+
+      k6-tracing:
+        image: ghcr.io/grafana/xk6-client-tracing:v0.0.9
+        environment:
+          - ENDPOINT=alloy:4317
+        restart: always
+        depends_on:
+          - tempo
+          - alloy
+
+      alloy:
+        image: grafana/alloy:v1.14.2
+        volumes:
+          - ./config.alloy:/etc/alloy/config.alloy
+        command:
+          - run
+          - /etc/alloy/config.alloy
+          - --storage.path=/var/lib/alloy/data
+          - --server.http.listen-addr=0.0.0.0:12345
+        environment:
+          - ALLOY_OTLP_UPSTREAM=tempo:4317
+        ports:
+          - "12345:12345"
+          - "4319:4317"
+        depends_on:
+          - tempo
+
+      prometheus:
+        image: prom/prometheus:latest
+        command:
+          - --config.file=/etc/prometheus.yaml
+          - --web.enable-remote-write-receiver
+          - --enable-feature=exemplar-storage
+          - --enable-feature=native-histograms
+        volumes:
+          - ./prometheus.yaml:/etc/prometheus.yaml
+        ports:
+          - "9090:9090"
+
+      grafana:
+        image: grafana/grafana:12.4.2
+        volumes:
+          - ./grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml
+        environment:
+          - GF_AUTH_ANONYMOUS_ENABLED=true
+          - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+          - GF_AUTH_DISABLE_LOGIN_FORM=true
+          - GF_FEATURE_TOGGLES_ENABLE=traceqlEditor metricsSummary
+        ports:
+          - "3000:3000"
+
+      vulture:
+        image: grafana/tempo-vulture:latest
+        restart: always
+        command:
+          - "-prometheus-listen-address=:8080"
+          - "-tempo-query-url=http://tempo:3200"
+          - "-tempo-push-url=http://tempo:4317"
+        depends_on:
+          - tempo
+    ```
+
+    The Tempo configuration (`tempo.yaml`) enables OTLP ingestion, S3-backed storage via MinIO, and the metrics-generator:
+
+    ```yaml
+    server:
+      http_listen_port: 3200
+      log_level: info
+
+    distributor:
+      receivers:
+        otlp:
+          protocols:
+            grpc:
+              endpoint: "tempo:4317"
+            http:
+              endpoint: "tempo:4318"
+
+    storage:
+      trace:
+        backend: s3
+        s3:
+          bucket: tempo
+          endpoint: minio:9000
+          access_key: tempo
+          secret_key: supersecret
+          insecure: true
+        wal:
+          path: /var/tempo/wal
+
+    ingest:
+      enabled: true
+      kafka:
+        address: redpanda:9092
+        topic: tempo-ingest
+
+    block_builder:
+      consume_cycle_duration: 30s
+
+    overrides:
+      defaults:
+        metrics_generator:
+          processors: ["span-metrics", "service-graphs"]
+          generate_native_histograms: both
+    ```
+  </Step>
+
+  <Step title="Send a test trace">
+    The `k6-tracing` service is already sending synthetic traces to Alloy, which forwards them to Tempo. To manually send a trace using OTLP HTTP, run:
+
+    ```bash
+    curl -X POST http://localhost:4318/v1/traces \
+      -H "Content-Type: application/json" \
+      -d '{
+        "resourceSpans": [{
+          "resource": {
+            "attributes": [{
+              "key": "service.name",
+              "value": { "stringValue": "my-test-service" }
+            }]
+          },
+          "scopeSpans": [{
+            "spans": [{
+              "traceId": "5b8aa5a2d2c872e8321cf37308d69df2",
+              "spanId": "051581bf3cb55c13",
+              "name": "test-span",
+              "startTimeUnixNano": "1544712660000000000",
+              "endTimeUnixNano": "1544712661000000000",
+              "kind": 2,
+              "status": { "code": 1 }
+            }]
+          }]
+        }]
+      }'
+    ```
+
+    A successful response is an empty JSON object `{}`. The span is now in the Redpanda queue and will be visible in Tempo within seconds.
+
+    <Tip>
+    Alloy also listens on port `4319` (mapped from container port `4317`) if you want to route your traces through the collector pipeline rather than directly to Tempo.
+    </Tip>
+  </Step>
+
+  <Step title="Query traces in Grafana">
+    Open [http://localhost:3000](http://localhost:3000) in your browser. Grafana is pre-configured with anonymous admin access.
+
+    **Search for recent traces:**
+
+    1. Navigate to **Explore**.
+    2. Select the **Tempo** data source.
+    3. Choose the **Search** tab.
+    4. Select **Run query** to list recent traces. Click any trace to see the span waterfall view.
+
+    **Run a TraceQL query:**
+
+    Switch to the **TraceQL** tab and try these queries:
+
+    ```traceql
+    { }
+    ```
+
+    Returns all available traces.
+
+    ```traceql
+    { resource.service.name = "my-test-service" }
+    ```
+
+    Returns traces from the service you sent manually.
+
+    ```traceql
+    { span:status = error }
+    ```
+
+    Returns traces containing spans in error state.
+
+    ```traceql
+    { trace:duration > 500ms }
+    ```
+
+    Returns traces that took longer than 500 ms end-to-end.
+
+    **Query via the HTTP API:**
+
+    You can also query Tempo directly without Grafana:
+
+    ```bash
+    curl -G http://localhost:3200/api/search \
+      --data-urlencode 'q={ resource.service.name = "shop-backend" }' \
+      --data-urlencode 'limit=5'
+    ```
+
+    **View the service graph:**
+
+    After Tempo runs for a couple of minutes, navigate to **Explore → Tempo → Service graph** and select **Run query**. The metrics-generator automatically builds a service dependency graph from the ingested traces.
+
+    **Explore with Traces Drilldown:**
+
+    Navigate to [http://localhost:3000/a/grafana-exploretraces-app](http://localhost:3000/a/grafana-exploretraces-app) to use the Traces Drilldown plugin. Change the dropdown from **Rate** / **Full traces** to **Duration** / **All spans** to see a histogram of span durations. Select **Slow traces** to investigate the slowest traces in the system.
+  </Step>
+</Steps>
+
+## Stopping the stack
+
+```bash
+docker compose down -v
+```
+
+The `-v` flag removes named volumes including the MinIO data and Tempo WAL.
+
+## Moving to production
+
+<Warning>
+The Docker Compose example uses MinIO and Redpanda in dev-container mode and is not suitable for production use. It is intended for exploration only.
+</Warning>
+
+For production deployments, consider:
 
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="Deploy on Kubernetes with Helm" icon="dharmachakra" href="https://grafana.com/docs/helm-charts/tempo-distributed/next/">
+    Use the Tempo distributed Helm chart for a full microservices deployment with independent scaling of each component.
+  </Card>
+  <Card title="Deploy on Kubernetes with Tanka" icon="cube" href="https://grafana.com/docs/tempo/latest/set-up-for-tracing/setup-tempo/deploy/kubernetes/tanka/">
+    Use the Jsonnet-based Tanka example for a complete microservices-mode cluster.
+  </Card>
+  <Card title="Intro to MLTP example" icon="layer-group" href="https://github.com/grafana/intro-to-mltp">
+    A self-contained environment with Mimir, Loki, Tempo, Pyroscope, and Grafana — with annotated configurations for every component.
+  </Card>
+  <Card title="Set up for tracing" icon="book" href="https://grafana.com/docs/tempo/latest/set-up-for-tracing/">
+    Full documentation for planning, deploying, and configuring Tempo for production.
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

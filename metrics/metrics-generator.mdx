@@ -1,0 +1,350 @@
+---
+title: "Metrics generator"
+description: "The metrics-generator is an optional Tempo component that derives RED metrics and service graphs from ingested traces, remote-writing them to a Prometheus-compatible backend."
+keywords: ["tempo", "metrics-generator", "span metrics", "service graphs", "RED metrics", "prometheus remote write"]
+---
+
+# Metrics generator
+
+The metrics-generator is an optional Tempo component that derives metrics from ingested traces. It reads span data, computes RED (Rate, Error, Duration) metrics, and writes the results to a Prometheus-compatible endpoint using the Prometheus remote-write protocol.
+
+<Info>
+In Grafana Cloud, the metrics-generator is disabled by default. Contact Grafana Support to enable metrics generation in your organization.
+</Info>
+
+## What is the metrics generator?
+
+Rather than running a separate service to produce metrics, the metrics-generator operates as a background component inside Tempo. It processes every span that Tempo ingests and derives structured Prometheus metrics from trace data — no additional instrumentation required in your applications.
+
+The metrics-generator answers three fundamental observability questions:
+
+| Question | Metric type | Meaning |
+|---|---|---|
+| How much traffic is my system handling? | Rate | Number of requests per second |
+| Where are failures occurring? | Error | Number of requests that are failing |
+| How fast is my system responding? | Duration | Distribution of request latency as a histogram |
+
+By querying these metrics in Prometheus or Grafana, you can see overall system health and drill down to per-service, per-namespace, or per-operation views using labels.
+
+The metrics-generator is especially valuable when your system has distributed tracing but does not yet have dedicated metrics instrumentation. It provides out-of-the-box RED metrics derived entirely from your existing tracing pipeline.
+
+## Architecture
+
+The metrics-generator internally runs a set of **processors**. Each processor ingests spans and produces a different category of metrics:
+
+<CardGroup cols={2}>
+  <Card title="Service graphs" icon="diagram-project" href="/metrics/service-graphs">
+    Builds a topology map of service dependencies by finding client-server span pairs. Produces request rate, error rate, and latency metrics labeled by the calling and receiving service.
+  </Card>
+  <Card title="Span metrics" icon="chart-line" href="/metrics/span-metrics">
+    Computes RED metrics for every unique combination of dimensions — service name, operation, span kind, status code, and custom attributes. Automatically adds trace exemplars.
+  </Card>
+</CardGroup>
+
+### Data flow
+
+```
+Traces (OTLP) → Tempo Distributor → Kafka (microservices) or in-process (single-binary)
+                                         ↓
+                               Metrics Generator
+                               ┌──────────────────┐
+                               │  service-graphs  │
+                               │  span-metrics    │
+                               └────────┬─────────┘
+                                        │ Prometheus remote write
+                                        ↓
+                               Prometheus / Grafana Mimir
+```
+
+In Tempo 3.x microservices mode, the metrics-generator consumes trace data from Kafka. In single-binary mode, the distributor calls the generator in-process without a separate gRPC connection.
+
+## Configuration
+
+### Enable the metrics generator
+
+The metrics-generator component and its processors are configured in the `metrics_generator` block. Processors are disabled by default and must be enabled per-tenant via the `overrides` section.
+
+```yaml
+metrics_generator:
+  # Processor-specific configuration
+  processor:
+    service_graphs:
+      # Maximum time to wait for both sides of a request edge before discarding
+      wait: 10s
+      # Maximum number of edges held in-memory at once
+      max_items: 10000
+      # Histogram buckets for request latency (seconds)
+      histogram_buckets: [0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.4, 12.8]
+      # Extra span attributes to add as metric labels
+      dimensions: []
+      # Span attributes used to identify the peer service for virtual nodes
+      peer_attributes: ["peer.service", "db.name", "db.system"]
+
+    span_metrics:
+      # Histogram buckets for span duration (seconds)
+      histogram_buckets: [0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128,
+                          0.256, 0.512, 1.024, 2.048, 4.096, 8.192, 16.384]
+      # Default intrinsic dimensions added to every span metric
+      intrinsic_dimensions:
+        service: true
+        span_name: true
+        span_kind: true
+        status_code: true
+        status_message: false  # high cardinality — disabled by default
+      # Extra span attributes to promote to metric labels
+      dimensions: []
+
+  # Registry controls how metrics are collected and written
+  registry:
+    # How often to flush metrics to the remote_write endpoint
+    collection_interval: 15s
+    # How long before a silent series is considered stale and removed
+    stale_duration: 15m
+    # Labels added to all generated metrics
+    external_labels: {}
+
+  # WAL storage for the Prometheus Agent used for remote write
+  storage:
+    path: /var/tempo/generator/wal
+    remote_write:
+      - url: http://prometheus:9090/api/v1/write
+        send_exemplars: true
+
+  # Discard spans older than this duration relative to their end time
+  metrics_ingestion_time_range_slack: 30s
+```
+
+### Enable processors per-tenant
+
+Processors are not enabled globally. Use the `overrides` section to enable them for a specific tenant (or for all tenants under `defaults`):
+
+```yaml
+overrides:
+  defaults:
+    metrics_generator:
+      processors:
+        - service-graphs
+        - span-metrics
+```
+
+You can also enable individual span metric subprocessors to reduce the number of metrics written:
+
+```yaml
+overrides:
+  defaults:
+    metrics_generator:
+      processors:
+        - service-graphs
+        - span-metrics-latency   # traces_spanmetrics_latency only
+        - span-metrics-count     # traces_spanmetrics_calls_total only
+        # span-metrics-size omitted — disable size counter
+```
+
+### Remote write to Prometheus
+
+The metrics-generator runs an embedded Prometheus Agent that remote-writes metrics on the configured `collection_interval`. The `remote_write` block accepts any [Prometheus-compatible remote write configuration](https://prometheus.io/docs/prometheus/latest/configuration/configuration/#remote_write):
+
+```yaml
+metrics_generator:
+  storage:
+    path: /var/tempo/generator/wal
+    remote_write_flush_deadline: 1m
+    remote_write_add_org_id_header: true  # forward X-Scope-OrgID for multi-tenancy
+    remote_write:
+      - url: https://mimir.example.com/api/v1/push
+        headers:
+          Authorization: Bearer <token>
+        send_exemplars: true
+```
+
+<Tip>
+Set `send_exemplars: true` on the remote write endpoint to propagate trace exemplars. Exemplars link individual Prometheus data points back to the originating trace ID, enabling one-click trace investigation from any metric spike.
+</Tip>
+
+## Available processors
+
+<AccordionGroup>
+  <Accordion title="service-graphs">
+    Analyzes traces to build a directed graph of service dependencies. The processor finds client-server span pairs, records the request count and latency from both sides, and emits labeled Prometheus metrics.
+
+    Key metrics:
+    - `traces_service_graph_request_total`
+    - `traces_service_graph_request_failed_total`
+    - `traces_service_graph_request_server_seconds`
+    - `traces_service_graph_request_client_seconds`
+
+    See [Service graphs](/metrics/service-graphs) for the full metric list and configuration reference.
+  </Accordion>
+  <Accordion title="span-metrics">
+    Computes RED metrics for every unique combination of configured dimensions across all ingested spans. Includes automatic exemplar injection.
+
+    Key metrics:
+    - `traces_spanmetrics_latency` (histogram)
+    - `traces_spanmetrics_calls_total` (counter)
+    - `traces_spanmetrics_size_total` (counter)
+
+    See [Span metrics](/metrics/span-metrics) for filter policies, dimension mappings, and exemplar configuration.
+  </Accordion>
+</AccordionGroup>
+
+## Native histograms
+
+The metrics-generator can produce [Prometheus native histograms](https://grafana.com/docs/mimir/latest/visualize/native-histograms/) in addition to classic explicit-bucket histograms. Native histograms offer higher resolution and more flexible bucket boundaries without requiring a fixed bucket configuration up front.
+
+To enable native histograms, configure the `generate_native_histograms` override and ensure your remote write endpoint supports ingesting them:
+
+```yaml
+overrides:
+  defaults:
+    metrics_generator:
+      generate_native_histograms: both  # "classic", "native", or "both"
+```
+
+<Warning>
+You must also update the receiving Prometheus or Mimir endpoint to ingest native histograms, and update any dashboard queries to use the native histogram query functions.
+</Warning>
+
+## Performance considerations
+
+### Cardinality
+
+Cardinality is the total number of unique label combinations for a given metric. High cardinality increases the number of active series, which affects memory and query performance in your metrics backend.
+
+The number of active series is determined by:
+
+1. **The number of distinct services and span names** — the primary drivers of cardinality with the default configuration.
+2. **The span kind and status code labels** — each has a small, bounded set of values (`span_kind` has five, `status_code` has three), so their impact is predictable.
+3. **Custom dimensions** — any span attribute promoted to a label multiplies active series by the number of distinct values that attribute takes. A `customer_id` attribute with 100,000 unique values could multiply series counts by 100,000.
+
+<Warning>
+Avoid adding high-cardinality span attributes (user IDs, request IDs, session tokens) as metric dimensions. Each new distinct value creates a new active series.
+</Warning>
+
+### Active series limits
+
+You can cap the number of active series per metrics-generator instance using per-tenant overrides:
+
+```yaml
+overrides:
+  defaults:
+    metrics_generator:
+      # Hard limit on active series per generator instance
+      max_active_series: 100000
+```
+
+If the limit is reached, no new series are created, but existing series continue to receive updates. Monitor `tempo_metrics_generator_registry_series_limited_total` to detect when series are being dropped.
+
+### Dry-run mode
+
+Before fully enabling the metrics-generator in production, use dry-run mode to estimate the active series your configuration will produce without writing any metrics to the backend:
+
+```yaml
+overrides:
+  defaults:
+    metrics_generator:
+      disable_collection: true  # generates metrics internally but does not remote-write
+```
+
+While dry-run is active, check the `tempo_metrics_generator_registry_active_series` metric on your Tempo instances to see the estimated series count. If the limit is already reached and this metric is capped, use `tempo_metrics_generator_registry_active_series_demand_estimate` (a HyperLogLog estimate) to see the true demand.
+
+## Enable with Grafana Alloy
+
+You can also generate span metrics and service graphs upstream of Tempo using Grafana Alloy. This is useful when you want to keep metrics generation close to the data source or avoid enabling the metrics-generator inside Tempo.
+
+<Steps>
+  <Step title="Install Grafana Alloy">
+    Follow the [Grafana Alloy installation guide](https://grafana.com/docs/alloy/latest/get-started/install/) for your platform.
+  </Step>
+  <Step title="Configure the OTLP receiver">
+    Add an OTLP receiver to accept trace data from your instrumented services:
+
+    ```alloy
+    otelcol.receiver.otlp "default" {
+      http {}
+      grpc {}
+
+      output {
+        traces = [
+          otelcol.connector.spanmetrics.default.input,
+          otelcol.exporter.otlp.tempo.input,
+        ]
+      }
+    }
+    ```
+  </Step>
+  <Step title="Configure the span metrics connector">
+    Add an `otelcol.connector.spanmetrics` block to produce RED metrics from the received spans:
+
+    ```alloy
+    otelcol.connector.spanmetrics "default" {
+      dimension {
+        name    = "http.method"
+        default = "GET"
+      }
+
+      dimension {
+        name = "http.target"
+      }
+
+      aggregation_temporality = "DELTA"
+
+      histogram {
+        explicit {
+          buckets = ["50ms", "100ms", "250ms", "1s", "5s", "10s"]
+        }
+      }
+
+      metrics_flush_interval = "15s"
+      namespace              = "traces.spanmetrics"
+
+      output {
+        metrics = [otelcol.exporter.prometheus.default.input]
+      }
+    }
+    ```
+  </Step>
+  <Step title="Configure the Prometheus exporter">
+    Export the generated metrics to Prometheus or Grafana Mimir:
+
+    ```alloy
+    otelcol.exporter.prometheus "default" {
+      forward_to = [prometheus.remote_write.mimir.receiver]
+    }
+
+    prometheus.remote_write "mimir" {
+      endpoint {
+        url = "https://mimir.example.com/api/v1/push"
+      }
+    }
+    ```
+  </Step>
+  <Step title="Configure the Tempo exporter">
+    Forward traces to Tempo for storage:
+
+    ```alloy
+    otelcol.exporter.otlp "tempo" {
+      client {
+        endpoint = "http://tempo:4317"
+      }
+    }
+    ```
+  </Step>
+</Steps>
+
+<Note>
+The server-side metrics-generator inside Tempo is generally more efficient and recommended for larger installations, since Alloy must receive and process every trace span before forwarding. Use the Alloy approach when you need metrics at the edge or when Tempo's metrics-generator is not available in your deployment.
+</Note>
+
+## Multitenancy
+
+When multi-tenancy is enabled, the metrics-generator forwards the `X-Scope-OrgID` header from the original ingestion request to the remote write endpoint. This ensures metrics are scoped to the correct tenant in Mimir or another multi-tenant Prometheus backend.
+
+To disable header forwarding (for example, if your remote write endpoint does not support it):
+
+```yaml
+metrics_generator:
+  storage:
+    remote_write_add_org_id_header: false
+```
+
+Per-tenant overrides for the metrics-generator (processors, active series limits, collection intervals) are configured in the `overrides` section of the Tempo configuration.

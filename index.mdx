@@ -1,97 +1,86 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Grafana Tempo"
+description: "High-volume, minimal-dependency distributed tracing backend. Store traces in object storage, query them with TraceQL, and visualize in Grafana."
 ---
 
-## Setting up
+Grafana Tempo is an open source, easy-to-use, and high-scale distributed tracing backend. Tempo is cost-efficient, requiring only object storage to operate, and is deeply integrated with Grafana, Prometheus, and Loki.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Deploy Tempo and send your first traces in minutes using Docker Compose.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Architecture" icon="sitemap" href="/concepts/architecture">
+    Understand Tempo's components, data flow, and deployment modes.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="TraceQL" icon="magnifying-glass" href="/concepts/traceql">
+    Learn Tempo's powerful query language for searching and analyzing traces.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="API Reference" icon="code" href="/api/overview">
+    Explore the full HTTP and gRPC API for ingesting and querying traces.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Why Grafana Tempo?
 
-Everything you need to create world-class documentation.
+<CardGroup cols={3}>
+  <Card title="Object Storage Only" icon="database">
+    No special indexing system required — Tempo writes directly to S3, GCS, or Azure Blob Storage, keeping operational costs low.
+  </Card>
+  <Card title="TraceQL Query Language" icon="terminal">
+    A purpose-built query language for traces, inspired by PromQL and LogQL, enabling powerful span-level filtering and aggregation.
+  </Card>
+  <Card title="Metrics from Traces" icon="chart-line">
+    Generate RED metrics (Rate, Errors, Duration), service graphs, and span metrics automatically from your trace data.
+  </Card>
+  <Card title="OpenTelemetry Native" icon="plug">
+    Built on OpenTelemetry standards with support for OTLP, Jaeger, and Zipkin trace formats.
+  </Card>
+  <Card title="Grafana Integration" icon="chart-mixed">
+    Native Grafana data source with Explore UI, trace visualization, and exemplar linking from metrics and logs.
+  </Card>
+  <Card title="Multi-tenancy" icon="users">
+    Run a single Tempo cluster serving multiple tenants with per-tenant ingestion limits and overrides.
+  </Card>
+</CardGroup>
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
-  </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
-  </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
-  </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+## Get started
 
-## Need inspiration?
+<Steps>
+  <Step title="Deploy Tempo">
+    Use Docker Compose for a quick local setup or Helm for Kubernetes. Tempo runs as a single binary in monolithic mode — no complex setup required.
+    
+    [Deploy with Docker Compose →](/quickstart)
+  </Step>
+  <Step title="Send traces">
+    Instrument your application with OpenTelemetry and configure the OTLP exporter to send spans to Tempo. Grafana Alloy works as a collector pipeline.
+    
+    [Configure ingestion →](/api/ingest)
+  </Step>
+  <Step title="Query with TraceQL">
+    Use the Grafana Explore UI or Tempo's HTTP API to search traces by service, duration, error status, or any span attribute.
+    
+    [Learn TraceQL →](/traceql/query-language)
+  </Step>
+  <Step title="Generate metrics">
+    Enable the metrics generator to automatically produce service graphs and RED metrics from your trace data, bridging traces and metrics.
+    
+    [Set up metrics generation →](/metrics/metrics-generator)
+  </Step>
+</Steps>
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+## Explore the docs
+
+<CardGroup cols={2}>
+  <Card title="Setup & Deployment" icon="server" href="/setup/deploy-monolithic">
+    Deploy Tempo in monolithic or microservices mode, on Kubernetes or bare metal.
+  </Card>
+  <Card title="Configuration reference" icon="sliders" href="/setup/configuration">
+    Full configuration reference covering storage, ingestion limits, and all components.
+  </Card>
+  <Card title="Operations guide" icon="wrench" href="/operations/storage-backends">
+    Manage storage backends, caching, multi-tenancy, and monitor Tempo in production.
+  </Card>
+  <Card title="Troubleshooting" icon="circle-question" href="/operations/troubleshooting">
+    Diagnose common issues with trace ingestion, search, and storage.
+  </Card>
+</CardGroup>

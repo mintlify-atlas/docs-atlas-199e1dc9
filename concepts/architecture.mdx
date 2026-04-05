@@ -1,0 +1,219 @@
+---
+title: Architecture
+description: Tempo's components, deployment modes, write path, read path, and storage design.
+keywords:
+  - Tempo architecture
+  - components
+  - monolithic
+  - microservices
+  - distributor
+  - querier
+  - object storage
+---
+
+# Architecture
+
+Grafana Tempo acts in two major capacities:
+
+- **Ingestion** — receiving trace spans from instrumented applications and collector pipelines, sorting span resources and attributes into columns in an Apache Parquet schema, then sending them to object storage for long-term retention.
+- **Retrieval** — fetching trace data from storage, either by a specific trace ID or by search parameters expressed as a TraceQL query.
+
+## Deployment modes
+
+All Tempo components are compiled into a single binary. The `-target` flag controls which component starts. This lets Tempo run in two modes.
+
+<Tabs>
+  <Tab title="Monolithic">
+    In monolithic mode, all components run inside a single process. This is the recommended starting point for teams new to Tempo.
+
+    ```bash
+    tempo -target=all -config.file=/etc/tempo.yaml
+    ```
+
+    **When to use monolithic mode:**
+    - Getting started or running a development environment
+    - Low-to-medium trace volumes
+    - Simplified operations with a single process to manage
+
+    <Note>
+    Even in monolithic mode, Tempo v3.0 requires a Kafka-compatible system (such as Apache Kafka, Redpanda, or WarpStream) for the write path.
+    </Note>
+  </Tab>
+  <Tab title="Microservices">
+    In microservices mode, each component runs as a separate process, allowing independent scaling of ingest and query capacity.
+
+    ```bash
+    # Example: start just the distributor
+    tempo -target=distributor -config.file=/etc/tempo.yaml
+
+    # Example: start just the querier
+    tempo -target=querier -config.file=/etc/tempo.yaml
+    ```
+
+    **When to use microservices mode:**
+    - High trace volumes where individual components need to scale independently
+    - Production deployments requiring fine-grained resource allocation
+    - Kubernetes environments using the [Tempo distributed Helm chart](https://grafana.com/docs/helm-charts/tempo-distributed/next/)
+
+    See the [example Helm deployment](https://github.com/grafana/tempo/tree/main/example/helm) for a reference microservices configuration.
+  </Tab>
+</Tabs>
+
+## Core components
+
+### Distributor
+
+The distributor accepts spans in multiple formats: **OpenTelemetry (OTLP)**, **Jaeger**, and **Zipkin**. It uses the receiver layer from the OpenTelemetry Collector. For best performance, use the OpenTelemetry Proto format. Grafana Alloy uses the OTLP exporter/receiver to send spans to Tempo by default.
+
+**Write path role:** Once data arrives, the distributor:
+
+1. Validates the request against configured limits.
+2. Shards traces by hashing the `traceID`.
+3. Writes records to Kafka partitions (using the partition ring to determine which partitions are active).
+
+A write is only acknowledged to the client after Kafka has confirmed receipt of the data.
+
+---
+
+### Kafka-compatible system
+
+Tempo uses a Kafka-compatible system (Apache Kafka, Redpanda, or WarpStream) as a durable queue between distributors and downstream components. This serves as a write-ahead log (WAL) and decouples the write and read paths.
+
+Because traces are sharded by trace ID to specific partitions, both block-builders and live-stores consume unique data without requiring deduplication. This enables Tempo to operate with a replication factor of 1 (RF1) while maintaining durability through Kafka.
+
+---
+
+### Block builder
+
+The block builder consumes from one or more Kafka partitions and builds blocks for long-term object storage. It organizes spans into blocks based on a configurable time window (for example, 5 minutes).
+
+**Write path role:** Turns the Kafka stream of spans into compacted, columnar Parquet blocks stored in object storage.
+
+---
+
+### Live store
+
+The live store is a read-path component responsible for serving **recent** trace data. It consumes trace data from Kafka and makes it available for queries, typically covering the last 30 minutes to 1 hour of data depending on configuration.
+
+Live stores own the partition lifecycle within Tempo. Tempo maintains a separate partition ring that tracks which partitions are active and which live stores own them.
+
+**Partition states:**
+
+| State | Description |
+|---|---|
+| Pending | No reads or writes. Initial state when a new partition is created. |
+| Active | Normal read-write mode. Distributors send data; queriers read. |
+| Inactive | Read-only. Deleted after a configured retention period. |
+
+**High availability:** Live stores are typically deployed across multiple availability zones. Each Tempo partition is owned by one live store per zone. If a live store in one zone becomes unavailable, the live store in another zone continues serving queries. The read quorum is 1 — queriers only need a response from one live store per partition.
+
+---
+
+### Query frontend
+
+The query frontend is the entry point for all trace queries — called by Grafana when a user requests a trace by ID or runs a TraceQL search.
+
+**Read path role:**
+
+- Shards the search space for an incoming query by splitting the block ID space into a configurable number of shards.
+- Queues sharded requests for queriers to process in parallel.
+- Concatenates results from all queriers into a single response.
+
+A simple HTTP endpoint exposes traces:
+
+```
+GET /api/traces/<traceID>
+```
+
+Queriers connect to the query frontend via a streaming gRPC connection.
+
+---
+
+### Querier
+
+Queriers carry out the actual examination of block data in object storage to find span data matching a trace ID or TraceQL query. They also query live stores for recent data not yet written to object storage, ensuring both historical and recent trace data are always available.
+
+The querier exposes an internal HTTP endpoint at `GET /querier/api/traces/<traceID>`. All queries should be directed to the query frontend, not the querier directly.
+
+---
+
+### Compactor
+
+The compactor ensures stored data is compressed and deduplicated. It also expires data once the retention period for that data has been reached. Compactors run on frequent scheduled intervals to process uncompacted blocks written by block builders.
+
+<Note>
+The **backend scheduler and worker** are a forward-looking replacement for the compactor. The scheduler tracks jobs assigned to workers for processing (compaction, retention). When the worker replaces the compactor, scale workers up at the same time the compactor is scaled to 0 to avoid conflicts.
+</Note>
+
+---
+
+### Metrics generator (optional)
+
+The metrics generator is an optional component that derives metrics from ingested traces and writes them to a metrics storage backend (such as Prometheus via remote write). Like live stores, the metrics generator consumes trace data from Kafka.
+
+It ships two built-in processors:
+
+- **span-metrics** — generates request rate, error rate, and duration histograms per service and operation.
+- **service-graphs** — generates a graph of request rates and error rates between services.
+
+## Write path
+
+The lifecycle of a trace write through Tempo:
+
+1. Trace data is sent from the tracing pipeline (OpenTelemetry Collector, Grafana Alloy) to a **distributor**.
+2. The distributor validates the request, shards traces by trace ID, and writes to **Kafka**.
+3. Kafka acknowledges the write, and the distributor returns a response to the client.
+4. **Live stores** consume from Kafka and make data immediately available for recent queries.
+5. **Block builders** consume from Kafka and build Parquet blocks for long-term object storage.
+
+## Read path
+
+The lifecycle of a trace read from Tempo:
+
+1. The **query frontend** receives a TraceQL query and shards it into jobs for recent data and long-term storage.
+2. **Queriers** retrieve recent data from **live stores**.
+3. For older data, queriers fetch Parquet blocks from **object storage**.
+4. Results are aggregated by the query frontend and returned to the user.
+
+## Storage
+
+### Object storage
+
+Tempo stores all tracing data in object storage. It supports three major object storage APIs:
+
+<CardGroup cols={3}>
+  <Card title="Amazon S3" icon="aws">
+    Amazon Simple Storage Service, including S3-compatible systems like MinIO.
+  </Card>
+  <Card title="Google Cloud Storage" icon="google">
+    GCS buckets in any Google Cloud region.
+  </Card>
+  <Card title="Microsoft Azure" icon="microsoft">
+    Azure Blob Storage containers.
+  </Card>
+</CardGroup>
+
+### Apache Parquet block format
+
+Tempo stores spans in [Apache Parquet](https://parquet.apache.org/) columnar format. This format is required for TraceQL to work. Parquet enables Tempo to efficiently scan only the columns relevant to a given query, significantly reducing read I/O compared to row-oriented formats.
+
+### Write-ahead log (WAL)
+
+The WAL is a local disk buffer used to protect against data loss before spans are successfully written to object storage. The WAL path is configurable in `storage.trace.wal.path`.
+
+## Important behaviors to keep in mind
+
+- There is no concept of the "end" of a trace. A trace can start with any span that holds a unique trace ID not previously seen by Tempo, and spans can be added at any point in the future.
+- When a trace ID is queried, Tempo returns all currently stored spans for that trace ID, presented as a mapped graph of parent/child/sibling relationships.
+- TraceQL queries return all matching traces for the given filters, not necessarily in chronological order. When the max trace limit for a query is reached, the query frontend returns results at that point and cancels outstanding querier requests.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Deploy Tempo locally with Docker Compose to see the architecture in action.
+  </Card>
+  <Card title="TraceQL" icon="code" href="/concepts/traceql">
+    Learn how to query traces using the TraceQL query language.
+  </Card>
+</CardGroup>

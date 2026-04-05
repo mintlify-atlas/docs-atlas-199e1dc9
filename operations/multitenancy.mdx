@@ -1,0 +1,248 @@
+---
+title: "Multi-tenancy"
+description: "Set up and configure multi-tenancy in Grafana Tempo, including tenant IDs, per-tenant limits, runtime overrides, and authentication."
+---
+
+# Multi-tenancy
+
+Tempo is a multi-tenant distributed tracing backend. Multiple tenants can coexist in a single Tempo cluster with full data isolation — each tenant's spans are stored separately and queries return only that tenant's data.
+
+Tempo uses the `X-Scope-OrgID` HTTP header to identify tenants. This header is used for both scoped writes (ingest) and scoped reads (queries).
+
+<Note>
+Refer to the [multi-tenant example](https://github.com/grafana/tempo/tree/main/example/docker-compose/multitenant) in the repository for a working Docker Compose setup that demonstrates multi-tenancy end-to-end.
+</Note>
+
+## Enabling multi-tenancy
+
+To enable multi-tenancy, set the following option on all Tempo components:
+
+```yaml
+multitenancy_enabled: true
+```
+
+Or via command-line flag:
+
+```bash
+--multitenancy.enabled=true
+```
+
+When this option is enabled, all Tempo components require the `X-Scope-OrgID` header on every request. Requests without this header are rejected.
+
+## How tenant IDs work
+
+Tenant IDs are arbitrary strings transmitted via the `X-Scope-OrgID` HTTP header. Multi-tenancy is supported on ingestion with both gRPC and HTTP for OTLP (OpenTelemetry Protocol).
+
+You can set the tenant ID in:
+
+- **OpenTelemetry Collector** configuration
+- **Grafana Alloy** configuration
+- Any HTTP/gRPC client using `curl` or other tools
+
+### OpenTelemetry Collector
+
+```yaml
+exporters:
+  otlp:
+    headers:
+      x-scope-orgid: my-tenant
+```
+
+### Grafana Alloy
+
+```alloy
+otelcol.exporter.otlphttp "tempo" {
+  client {
+    headers = {
+      "X-Scope-OrgID" = "1234",
+    }
+    endpoint = "http://tempo:4318"
+    tls {
+      insecure = true
+      insecure_skip_verify = true
+    }
+  }
+}
+```
+
+### Grafana data source
+
+Configure the Tempo data source in Grafana to forward the tenant header with every request:
+
+```yaml
+- name: Tempo-Multitenant
+  jsonData:
+    httpHeaderName1: "X-Scope-OrgID"
+  secureJsonData:
+    httpHeaderValue1: "my-tenant"
+```
+
+## Setting up multi-tenancy
+
+<Steps>
+  <Step title="Enable multitenancy in Tempo">
+    Add `multitenancy_enabled: true` to your Tempo configuration file and restart all components.
+
+    ```yaml
+    multitenancy_enabled: true
+    ```
+  </Step>
+  <Step title="Configure your tracing pipeline">
+    Update your OpenTelemetry Collector or Grafana Alloy configuration to attach the `X-Scope-OrgID` header on every push to Tempo.
+
+    ```yaml
+    # OpenTelemetry Collector exporter config
+    exporters:
+      otlp:
+        headers:
+          x-scope-orgid: my-tenant
+    ```
+  </Step>
+  <Step title="Configure the Grafana data source">
+    Add the `X-Scope-OrgID` header to your Tempo data source in Grafana so that queries are scoped to the correct tenant.
+
+    ```yaml
+    - name: Tempo-Multitenant
+      jsonData:
+        httpHeaderName1: "X-Scope-OrgID"
+      secureJsonData:
+        httpHeaderValue1: "my-tenant"
+    ```
+  </Step>
+  <Step title="(Optional) Configure per-tenant overrides">
+    Create an `overrides.yaml` file and reference it from `tempo.yaml` to apply different limits and settings per tenant.
+  </Step>
+</Steps>
+
+## Per-tenant limits and overrides
+
+After enabling multi-tenancy, you can customize settings per tenant using runtime overrides. This is useful when different tenants have different requirements for block retention, ingestion limits, or metrics generation.
+
+### Referencing the overrides file
+
+```yaml
+# tempo.yaml
+overrides:
+  per_tenant_override_config: /conf/overrides.yaml
+```
+
+### Overrides file format
+
+```yaml
+# overrides.yaml
+overrides:
+  "tenant-a":
+    compaction:
+      block_retention: 24h
+    ingestion:
+      burst_size_bytes: 20000000
+      rate_limit_bytes: 4000000
+      max_traces_per_user: 10000
+    global:
+      max_bytes_per_trace: 30000000
+    metrics_generator:
+      collection_interval: 15s
+      ring_size: 2
+      max_active_series: 5000
+      processors:
+        - span-metrics
+        - service-graphs
+      forwarder:
+        queue_size: 5000
+        workers: 3
+
+  "tenant-b":
+    compaction:
+      block_retention: 48h
+    ingestion:
+      burst_size_bytes: 20000000
+      rate_limit_bytes: 4000000
+      max_traces_per_user: 10000
+    global:
+      max_bytes_per_trace: 30000000
+    metrics_generator:
+      ring_size: 2
+      max_active_series: 100000
+      processors: []
+      forwarder:
+        queue_size: 5000
+        workers: 3
+```
+
+<Warning>
+When using per-tenant overrides, you must explicitly set every field you want to preserve. Tempo replaces unset fields with zero values, not with the defaults from your main configuration. For example, omitting `block_retention` can result in a `0s` retention, which effectively disables block retention for that tenant.
+</Warning>
+
+The overrides file is dynamically loaded. You can update it at runtime without restarting Tempo.
+
+### Wildcard overrides
+
+Use `"*"` as the tenant ID to apply defaults to all tenants that do not have an explicit entry:
+
+```yaml
+overrides:
+  "*":
+    ingestion:
+      burst_size_bytes: 20000000
+      rate_limit_bytes: 15000000
+      max_traces_per_user: 10000
+    global:
+      max_bytes_per_trace: 5000000
+```
+
+### Key override fields
+
+| Field | Description | Default |
+|---|---|---|
+| `ingestion.rate_limit_bytes` | Per-user ingestion rate limit in bytes per second | 15 MB |
+| `ingestion.burst_size_bytes` | Burst size for ingestion rate limiting | 20 MB |
+| `ingestion.max_traces_per_user` | Maximum number of active traces per live-store per tenant | 10000 |
+| `global.max_bytes_per_trace` | Maximum size of a single trace in bytes | 0 (disabled) |
+| `compaction.block_retention` | How long to retain blocks for this tenant | Global default |
+| `read.max_search_duration` | Maximum time range allowed for search queries | 0 (uses global) |
+| `read.max_bytes_per_tag_values_query` | Maximum response size for tag-values queries | 1 MB |
+
+## Global default limits
+
+You can also set global defaults that apply to all tenants in the main configuration:
+
+```yaml
+overrides:
+  defaults:
+    ingestion:
+      rate_strategy: local           # "local" or "global"
+      rate_limit_bytes: 15000000     # 15 MB/s per distributor
+      burst_size_bytes: 20000000     # 20 MB burst
+      max_traces_per_user: 10000
+
+    global:
+      max_bytes_per_trace: 5000000   # 5 MB per trace
+
+    read:
+      max_search_duration: 168h      # 7 days
+```
+
+### Rate strategies
+
+- **`local`** — each distributor enforces the limit independently. With `rate_limit_bytes: 15000000` and 5 distributors, the effective cluster-wide limit is 75 MB/s.
+- **`global`** — the limit is shared across all distributors via the distributor ring. With `rate_limit_bytes: 15000000` and 5 distributors, each distributor enforces ~3 MB/s.
+
+## Authentication
+
+Tempo does not include an authentication layer. You must run an authenticating reverse proxy in front of Tempo that sets the `X-Scope-OrgID` header based on the authenticated identity.
+
+Supported reverse proxy options:
+
+- [HAProxy](https://docs.haproxy.org/)
+- [NGINX](https://docs.nginx.com/nginx/) with HTTP basic authentication
+- [OAuth2 Proxy](https://oauth2-proxy.github.io/oauth2-proxy/)
+- [Pomerium](https://www.pomerium.com/docs)
+
+<Note>
+When using Tempo in multi-tenant mode, clients setting `X-Scope-OrgID` are assumed to be trusted. The reverse proxy is responsible for authenticating the user and populating this header with the correct tenant ID.
+</Note>
+
+## Further reading
+
+- [Overrides configuration reference](/setup/configuration) — full list of override fields
+- [API reference](/api/overview) — Overrides API endpoints for runtime configuration

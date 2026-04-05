@@ -1,0 +1,707 @@
+---
+title: "Configuration reference"
+description: "Complete reference for Grafana Tempo configuration. Covers all YAML configuration blocks including server, distributor, ingest (Kafka), block-builder, live-store, querier, query-frontend, storage, overrides, and metrics-generator."
+---
+
+# Configuration reference
+
+Tempo is configured using a YAML file passed to the binary with `--config.file`. This page documents all major configuration sections with real examples from the Tempo source.
+
+<Tip>
+  Duration values throughout the configuration support these units: `ns`, `us` (or `µs`), `ms`, `s`, `m`, `h`. See the [Go time package](https://pkg.go.dev/time#ParseDuration) for details.
+</Tip>
+
+## Configuration file format
+
+The configuration file is YAML. Pass it to Tempo at startup:
+
+```bash
+tempo --config.file=/etc/tempo/config.yaml
+```
+
+Verify a configuration file without starting Tempo:
+
+```bash
+tempo --config.file=/etc/tempo/config.yaml --config.verify
+```
+
+## Environment variables
+
+Pass `--config.expand-env=true` to substitute environment variables in the configuration file. Use `${VAR}` or `${VAR:-default_value}` syntax:
+
+```yaml
+storage:
+  trace:
+    s3:
+      access_key: ${AWS_ACCESS_KEY_ID}
+      secret_key: ${AWS_SECRET_ACCESS_KEY:-changeme}
+```
+
+```bash
+tempo --config.file=/etc/tempo/config.yaml --config.expand-env=true
+```
+
+## CLI flags
+
+Every configuration option has a corresponding CLI flag. Use `--<module>.<setting>` patterns. Common flags:
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--target` | `all` | Deployment target (`all` = monolithic, or individual component name). |
+| `--config.file` | | Path to config file. |
+| `--config.expand-env` | `false` | Expand environment variables. |
+| `--config.verify` | `false` | Verify config and exit. |
+| `--server.http-listen-port` | `3200` | HTTP listen port. |
+| `--server.grpc-listen-port` | `9095` | gRPC listen port. |
+| `--log.level` | `info` | Log level: `debug`, `info`, `warn`, `error`. |
+| `--log.format` | `logfmt` | Log format: `logfmt` or `json`. |
+| `--multitenancy.enabled` | `false` | Enable multi-tenancy. |
+| `--shutdown-delay` | `0` | Delay between SIGTERM and shutdown (for graceful drain). |
+
+## Configuration sections
+
+<AccordionGroup>
+
+  <Accordion title="server">
+    Controls the HTTP and gRPC listen addresses and timeouts.
+
+    ```yaml
+    # Optional. Enable multitenancy; requires X-Scope-OrgID on all requests.
+    [multitenancy_enabled: <bool> | default = false]
+
+    # Optional. String prefix for all HTTP API endpoints.
+    [http_api_prefix: <string>]
+
+    server:
+      # HTTP server listen host
+      [http_listen_address: <string>]
+
+      # HTTP server listen port
+      [http_listen_port: <int> | default = 3200]
+
+      # gRPC server listen host
+      [grpc_listen_address: <string>]
+
+      # gRPC server listen port
+      [grpc_listen_port: <int> | default = 9095]
+
+      # Register instrumentation handlers (/metrics, etc.)
+      [register_instrumentation: <boolean> | default = true]
+
+      # Timeout for graceful shutdowns
+      [graceful_shutdown_timeout: <duration> | default = 30s]
+
+      # Read timeout for HTTP server
+      [http_server_read_timeout: <duration> | default = 30s]
+
+      # Write timeout for HTTP server
+      [http_server_write_timeout: <duration> | default = 30s]
+
+      # Idle timeout for HTTP server
+      [http_server_idle_timeout: <duration> | default = 120s]
+
+      # Max gRPC message size that can be received.
+      # Increase if you have large traces.
+      [grpc_server_max_recv_msg_size: <int> | default = 16777216]
+
+      # Max gRPC message size that can be sent.
+      # Increase if you have large traces.
+      [grpc_server_max_send_msg_size: <int> | default = 16777216]
+    ```
+  </Accordion>
+
+  <Accordion title="distributor">
+    Distributors receive spans, apply limits and forwarding, and route them to the configured Kafka topic.
+
+    The receiver configuration is passed to OpenTelemetry Collector receivers. By default, receivers listen on `localhost`. In Docker or Kubernetes, specify the bind address explicitly.
+
+    ```yaml
+    distributor:
+      receivers:
+        otlp:
+          protocols:
+            grpc:
+              endpoint: "0.0.0.0:4317"  # default: localhost:4317
+            http:
+              endpoint: "0.0.0.0:4318"  # default: localhost:4318
+        jaeger:
+          protocols:
+            thrift_http:
+            grpc:
+            thrift_binary:
+            thrift_compact:
+        zipkin:
+
+      # Optional. Log every received span (not recommended for production).
+      log_received_spans:
+        [enabled: <boolean> | default = false]
+        [include_all_attributes: <boolean> | default = false]
+        [filter_by_status_error: <boolean> | default = false]
+
+      # Optional. Log every discarded span.
+      log_discarded_spans:
+        [enabled: <boolean> | default = false]
+
+      # Optional. Truncate attribute keys/values exceeding this size.
+      # Use to prevent OOM errors from traces with very large attributes.
+      [max_attribute_bytes: <int> | default = 2048]
+    ```
+
+    <Warning>
+      In Tempo 2.7 and later, the OTLP receiver defaults to binding on `localhost` instead of `0.0.0.0`. Tempo running in a Docker container or Kubernetes pod must set the endpoint explicitly (for example, `"0.0.0.0:4317"`) to accept connections from other containers.
+    </Warning>
+  </Accordion>
+
+  <Accordion title="ingest (Kafka)">
+    Tempo 3.0 requires a Kafka-compatible system as a durable write-ahead log. The distributor writes incoming trace data to Kafka; block-builders and live-stores consume from it.
+
+    ```yaml
+    ingest:
+      enabled: true
+      kafka:
+        # Kafka broker address
+        [address: <string> | default = "localhost:9092"]
+
+        # Kafka topic name
+        [topic: <string>]
+
+        # Kafka client ID
+        [client_id: <string>]
+
+        # Timeout for opening a connection to a Kafka broker
+        [dial_timeout: <duration> | default = 2s]
+
+        # Timeout for writing a request to the Kafka backend
+        [write_timeout: <duration> | default = 10s]
+
+        # SASL username for authentication
+        [sasl_username: <string>]
+
+        # SASL password for authentication
+        [sasl_password: <string>]
+
+        # Auto-create the Kafka topic if it doesn't exist
+        [auto_create_topic_enabled: <bool> | default = true]
+
+        # Default number of partitions for auto-created topics
+        [auto_create_topic_default_partitions: <int> | default = 1000]
+
+        # Maximum size of a Kafka record
+        [producer_max_record_size_bytes: <int>]
+
+        # Maximum buffered/unacknowledged bytes. 0 to disable.
+        [producer_max_buffered_bytes: <int> | default = 1073741824]
+    ```
+  </Accordion>
+
+  <Accordion title="block_builder">
+    The block-builder consumes trace data from Kafka and writes blocks to long-term object storage.
+
+    ```yaml
+    block_builder:
+      # Instance ID (defaults to hostname)
+      [instance_id: <string>]
+
+      # Interval between Kafka consumption cycles
+      [consume_cycle_duration: <duration> | default = 5m]
+
+      # Maximum bytes consumed per cycle. 0 to disable.
+      [max_consuming_bytes: <uint64> | default = 5000000000]
+
+      # WAL path for the block builder
+      wal:
+        [path: <string> | default = "/var/tempo/block-builder/traces"]
+    ```
+  </Accordion>
+
+  <Accordion title="live_store">
+    The live-store consumes trace data from Kafka and serves recent data queries in real time.
+
+    ```yaml
+    live_store:
+      # How often to commit to Kafka. 0s means synchronous commits.
+      [commit_interval: <duration> | default = 5s]
+
+      # How often to sweep tenants and move traces from live → WAL → completed blocks.
+      [flush_check_period: <duration> | default = 5s]
+
+      # Idle period before flushing a trace to the WAL.
+      [max_trace_idle: <duration> | default = 5s]
+
+      # Maximum time a trace can stay in the live-store before flush.
+      [max_trace_live: <duration> | default = 30s]
+
+      # Maximum total bytes of live traces. 0 to disable.
+      [max_live_traces_bytes: <uint64> | default = 250000000]
+
+      # Maximum block size before cutting a new block.
+      [max_block_bytes: <uint64> | default = 104857600]
+
+      # Maximum time before cutting a new block.
+      [max_block_duration: <duration> | default = 1m]
+
+      # How long to keep completed blocks in the live-store.
+      [complete_block_timeout: <duration> | default = 1h]
+    ```
+  </Accordion>
+
+  <Accordion title="storage">
+    Configures TempoDB, the storage backend for trace blocks and the WAL.
+
+    Tempo supports S3, GCS, Azure Blob Storage, and local disk (monolithic mode only).
+
+    ```yaml
+    storage:
+      trace:
+        # Storage backend: "s3", "gcs", "azure", or "local"
+        [backend: <string>]
+
+        # S3 configuration
+        s3:
+          [bucket: <string>]
+          [endpoint: <string>]          # e.g. s3.us-east-1.amazonaws.com
+          [region: <string>]
+          [access_key: <string>]
+          [secret_key: <string>]
+          [insecure: <bool>]            # set true only for dev (MinIO)
+          [tls_insecure_skip_verify: <bool>]
+          [hedge_requests_at: <duration>]      # e.g. 500ms
+          [hedge_requests_up_to: <int> | default = 2]
+
+        # GCS configuration
+        gcs:
+          [bucket_name: <string>]
+          [prefix: <string>]
+          [hedge_requests_at: <duration>]
+          [hedge_requests_up_to: <int> | default = 2]
+
+        # Azure Blob Storage configuration
+        azure:
+          [container_name: <string>]
+          [storage_account_name: <string>]
+          [storage_account_key: <string>]
+          [use_managed_identity: <bool>]
+          [use_federated_token: <bool>]     # for Azure Workload Identity
+          [hedge_requests_at: <duration>]
+          [hedge_requests_up_to: <int> | default = 2]
+
+        # Local storage (monolithic mode only)
+        local:
+          [path: <string>]
+
+        # How often to refresh the blocklist from the backend
+        [blocklist_poll: <duration> | default = 5m]
+
+        # WAL configuration
+        wal:
+          [path: <string> | default = "/var/tempo/wal"]
+
+        # Block configuration
+        block:
+          # Block format version. Options: vParquet4, vParquet5
+          [version: <string> | default = vParquet4]
+
+          # Bloom filter false positive rate
+          [bloom_filter_false_positive: <float> | default = 0.01]
+    ```
+
+    <Note>
+      Local storage is not suitable for distributed deployments. All components must share the same disk, which is only possible in monolithic mode. Use object storage for any production workload.
+    </Note>
+
+    ### S3 example (production)
+
+    ```yaml
+    storage:
+      trace:
+        backend: s3
+        s3:
+          bucket: my-tempo-traces
+          endpoint: s3.us-east-1.amazonaws.com
+          region: us-east-1
+          hedge_requests_at: 500ms
+          hedge_requests_up_to: 2
+        wal:
+          path: /var/tempo/wal
+        block:
+          version: vParquet4
+    ```
+
+    ### GCS example (production)
+
+    ```yaml
+    storage:
+      trace:
+        backend: gcs
+        gcs:
+          bucket_name: my-tempo-traces
+          hedge_requests_at: 500ms
+        wal:
+          path: /var/tempo/wal
+    ```
+  </Accordion>
+
+  <Accordion title="compactor (backend_scheduler + backend_worker)">
+    In Tempo 3.0, compaction is handled by the backend-scheduler and backend-worker components. The scheduler coordinates jobs; workers execute them.
+
+    ```yaml
+    backend_scheduler:
+      provider:
+        compaction:
+          compaction:
+            # How long to retain trace blocks (default: 14 days)
+            [block_retention: <duration> | default = 336h]
+
+            # How long to keep compacted blocks before deletion
+            [compacted_block_retention: <duration> | default = 1h]
+
+            # Blocks in this window are compacted together
+            [compaction_window: <duration> | default = 1h]
+
+            # Maximum size of a compacted block in bytes
+            [max_block_bytes: <int> | default = 107374182400]
+
+      # Path to store local scheduler state
+      [local_work_path: <string> | default = "/var/tempo"]
+
+    backend_worker:
+      # Address of the backend scheduler
+      [backend_scheduler_addr: <string>]
+
+      compaction:
+        [block_retention: <duration> | default = 336h]
+        [compacted_block_retention: <duration> | default = 1h]
+    ```
+  </Accordion>
+
+  <Accordion title="querier">
+    The querier fetches trace data from the live-store and backend storage in response to query-frontend subqueries.
+
+    ```yaml
+    querier:
+      # Maximum number of simultaneous subqueries
+      [max_concurrent_queries: <int> | default = 20]
+
+      # Enable querying the live-store for recent data
+      [query_live_store: <bool> | default = false]
+
+      trace_by_id:
+        # Timeout for trace lookup requests
+        [query_timeout: <duration> | default = 10s]
+
+      search:
+        # Timeout for search requests
+        [query_timeout: <duration> | default = 30s]
+
+      # Worker that connects to the query-frontend
+      frontend_worker:
+        # Address of the query-frontend gRPC endpoint
+        [frontend_address: <string>]
+    ```
+  </Accordion>
+
+  <Accordion title="query_frontend">
+    The query-frontend shards incoming requests for parallel processing by queriers.
+
+    ```yaml
+    query_frontend:
+      # Number of times to retry a request sent to a querier
+      [max_retries: <int> | default = 2]
+
+      # Maximum outstanding requests per tenant; requests beyond this return HTTP 429
+      [max_outstanding_per_tenant: <int> | default = 2000]
+
+      # Maximum allowed TraceQL expression size in bytes
+      [max_query_expression_size_bytes: <int> | default = 131072]
+
+      search:
+        # Number of concurrent backend search jobs
+        [concurrent_jobs: <int> | default = 1000]
+
+        # Default search result limit
+        [default_result_limit: <int> | default = 20]
+
+        # Maximum allowed search limit. Set to 0 to disable.
+        [max_result_limit: <int> | default = 262144]
+
+        # Maximum allowed search time range. 0 disables the limit.
+        [max_duration: <duration> | default = 168h]
+
+        # Time ranges newer than this are searched from live-stores only
+        [query_backend_after: <duration> | default = 15m]
+
+        # Maximum spans returned per span set
+        [max_spans_per_span_set: <int> | default = 100]
+
+      trace_by_id:
+        # Number of shards for a trace-by-ID query
+        [query_shards: <int> | default = 50]
+
+      metrics:
+        # Maximum allowed time range for metrics queries
+        [max_duration: <duration> | default = 24h]
+    ```
+  </Accordion>
+
+  <Accordion title="overrides">
+    Configure ingestion limits, search limits, and other per-tenant settings.
+
+    ```yaml
+    overrides:
+      defaults:
+        ingestion:
+          # Rate strategy: "local" or "global"
+          [rate_strategy: <string> | default = local]
+
+          # Per-user ingestion rate limit in bytes
+          [rate_limit_bytes: <int> | default = 15000000]
+
+          # Burst size in bytes
+          [burst_size_bytes: <int> | default = 20000000]
+
+          # Maximum active traces per user, per live-store
+          [max_traces_per_user: <int> | default = 10000]
+
+          # Maximum active traces per user, across the cluster. 0 disables.
+          [max_global_traces_per_user: <int> | default = 0]
+
+        read:
+          # Maximum search duration per user
+          [max_search_duration: <duration> | default = 0s]
+
+        compaction:
+          # Per-user block retention. 0 uses the global compaction setting.
+          [block_retention: <duration> | default = 0s]
+
+        global:
+          # Maximum size of a single trace in bytes. 0 disables.
+          [max_bytes_per_trace: <int> | default = 0]
+
+        metrics_generator:
+          # Processors to enable per tenant
+          [processors: <list of strings>]
+    ```
+
+    ### Scoped overrides format (Tempo 3.0)
+
+    Tempo 3.0 requires the scoped `defaults` format. The legacy flat format causes Tempo to refuse to start.
+
+    ```yaml
+    # Correct (scoped) format — Tempo 2.3+
+    overrides:
+      defaults:
+        ingestion:
+          rate_limit_bytes: 20000000
+          burst_size_bytes: 20000000
+          max_traces_per_user: 100000
+        global:
+          max_bytes_per_trace: 30000000
+    ```
+
+    ### Per-tenant overrides
+
+    To apply different limits to specific tenants, use a separate overrides file:
+
+    ```yaml
+    # main config.yaml
+    overrides:
+      per_tenant_override_config: /etc/tempo/overrides.yaml
+    ```
+
+    ```yaml
+    # /etc/tempo/overrides.yaml
+    overrides:
+      "tenant-a":
+        ingestion:
+          rate_limit_bytes: 50000000
+      "tenant-b":
+        compaction:
+          block_retention: 720h  # 30 days
+    ```
+  </Accordion>
+
+  <Accordion title="metrics_generator">
+    The metrics-generator processes spans and writes metrics using Prometheus remote write. Processors are disabled by default; enable them per tenant in the overrides section.
+
+    ```yaml
+    metrics_generator:
+      processor:
+        service_graphs:
+          # Timeout for edges (span pairs)
+          [wait: <duration> | default = 10s]
+
+          # Maximum number of edges in the store
+          [max_items: <int> | default = 10000]
+
+          # Latency histogram buckets in seconds
+          [histogram_buckets: <list of float>]
+
+        span_metrics:
+          # Latency histogram buckets in seconds
+          [histogram_buckets: <list of float>]
+
+          # Additional label dimensions from span attributes
+          [dimensions: <list of string>]
+
+      registry:
+        # How often to collect and remote-write metrics
+        [collection_interval: <duration> | default = 15s]
+
+        # Labels added to all generated metrics
+        [external_labels: <map>]
+
+      storage:
+        # Path for the Prometheus WAL
+        path: /var/tempo/generator/wal
+
+        # Remote write targets (standard Prometheus remote_write config)
+        remote_write:
+          - url: http://prometheus:9090/api/v1/write
+            send_exemplars: true
+    ```
+
+    Enable processors for all tenants in the overrides section:
+
+    ```yaml
+    overrides:
+      defaults:
+        metrics_generator:
+          processors: ["span-metrics", "service-graphs"]
+    ```
+  </Accordion>
+
+  <Accordion title="memberlist">
+    Memberlist is the default mechanism for all Tempo components to coordinate ring membership and block lists.
+
+    ```yaml
+    memberlist:
+      # Other cluster members to join (can be DNS names)
+      # Example for Kubernetes headless service:
+      #   join_members:
+      #     - gossip-ring.tracing.svc.cluster.local:7946
+      [join_members: <list of string>]
+
+      # Port for memberlist gossip
+      [bind_port: <int> | default = 7946]
+
+      # Interval between push/pull syncs
+      [pull_push_interval: <duration> | default = 30s]
+
+      # How often to gossip
+      [gossip_interval: <duration> | default = 1s]
+
+      # Timeout for leaving the cluster
+      [leave_timeout: <duration> | default = 5s]
+    ```
+  </Accordion>
+
+</AccordionGroup>
+
+## Full example `config.yaml`
+
+The following is a complete working configuration based on the single-binary Docker Compose example in the Tempo repository. Adjust addresses, credentials, and retention for your environment.
+
+```yaml
+# Monolithic mode: all components in one process
+stream_over_http_enabled: true
+partition_ring_live_store: true
+
+server:
+  http_listen_port: 3200
+  log_level: info
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: "0.0.0.0:4317"
+        http:
+          endpoint: "0.0.0.0:4318"
+
+# Kafka-compatible queue (required in Tempo 3.0+)
+ingest:
+  enabled: true
+  kafka:
+    address: redpanda:9092
+    topic: tempo-ingest
+
+block_builder:
+  consume_cycle_duration: 30s
+
+backend_scheduler:
+  provider:
+    compaction:
+      compaction:
+        block_retention: 336h  # 14 days
+
+backend_worker:
+  backend_scheduler_addr: localhost:9095
+  compaction:
+    block_retention: 336h
+  ring:
+    kvstore:
+      store: memberlist
+
+querier:
+  query_live_store: true
+
+query_frontend:
+  rf1_after: "1999-01-01T00:00:00Z"
+  search:
+    max_result_limit: 262144
+    max_duration: 168h
+
+metrics_generator:
+  registry:
+    external_labels:
+      source: tempo
+      cluster: production
+  storage:
+    path: /var/tempo/generator/wal
+    remote_write:
+      - url: http://prometheus:9090/api/v1/write
+        send_exemplars: true
+
+storage:
+  trace:
+    backend: s3
+    s3:
+      bucket: my-tempo-traces
+      endpoint: s3.us-east-1.amazonaws.com
+      region: us-east-1
+      access_key: ${AWS_ACCESS_KEY_ID}
+      secret_key: ${AWS_SECRET_ACCESS_KEY}
+      hedge_requests_at: 500ms
+      hedge_requests_up_to: 2
+    wal:
+      path: /var/tempo/wal
+    block:
+      version: vParquet4
+
+overrides:
+  defaults:
+    ingestion:
+      rate_limit_bytes: 15000000
+      burst_size_bytes: 20000000
+      max_traces_per_user: 10000
+    global:
+      max_bytes_per_trace: 50000000
+    metrics_generator:
+      processors: ["span-metrics", "service-graphs"]
+      generate_native_histograms: both
+
+usage_report:
+  reporting_enabled: false
+```
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Deploy Tempo (monolithic mode)" icon="box" href="/setup/deploy-monolithic">
+    Run Tempo as a single process using Docker or the binary.
+  </Card>
+  <Card title="Deploy Tempo on Kubernetes" icon="cloud" href="/setup/deploy-kubernetes">
+    Deploy with Helm charts in monolithic or microservices mode.
+  </Card>
+</CardGroup>

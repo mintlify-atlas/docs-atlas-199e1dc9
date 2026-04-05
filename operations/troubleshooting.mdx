@@ -1,0 +1,440 @@
+---
+title: "Troubleshooting"
+description: "Diagnose and resolve common Grafana Tempo issues including missing traces, query failures, high memory usage, and storage problems."
+---
+
+# Troubleshooting
+
+This page covers common operational issues and how to diagnose them. For a full list of remediations for firing alerts, refer to the [Tempo runbook](https://github.com/grafana/tempo/blob/main/operations/tempo-mixin/runbook.md).
+
+<AccordionGroup>
+  <Accordion title="Traces not appearing in Tempo">
+
+The two main causes of missing traces are ingestion issues and query issues.
+
+## Step 1: Check that spans are reaching the distributor
+
+Check the following metrics. Both should be greater than `0` shortly after the application starts sending traces.
+
+```promql
+# Spans received by the distributor
+tempo_distributor_spans_received_total
+
+# Traces created in the live store
+tempo_live_store_traces_created_total
+```
+
+You can check these metrics at `http://<tempo-address>:<tempo-http-port>/metrics` or in Prometheus.
+
+### `tempo_distributor_spans_received_total` is 0
+
+Possible causes:
+
+- The application is using an incorrect protocol or port combination.
+- The sampler is configured with a very low sampling rate (probabilistic sampling may only emit 1 in 1000 traces).
+- The application is running inside Docker and sending traces to an incorrect endpoint.
+
+**Solutions:**
+
+- Verify the protocol and port. Each SDK defaults to a specific protocol (e.g., Jaeger Go client uses Thrift Compact over UDP by default).
+- Check the sampler configuration and increase the sampling rate for testing.
+- If using Docker, ensure the application is sending traces to `tempo:<receiver-port>`, not `localhost`.
+
+### `tempo_live_store_traces_created_total` is 0
+
+Possible causes when using the distributed architecture:
+
+- The distributor is failing to write to Kafka.
+- The live-stores are not consuming from Kafka.
+
+**Diagnose:**
+
+- Check distributor logs for Kafka write errors such as `msg="failed to write to kafka"`.
+- Verify Kafka is healthy and the distributors can reach it.
+- Check live-store logs for consumer errors and monitor consumer lag metrics.
+
+## Step 2: Enable debug logging of received spans
+
+Add the following flag to the distributor to log all received spans:
+
+```yaml
+distributor:
+  log_received_spans:
+    enabled: true
+```
+
+## Step 3: Check for span drops
+
+Check whether the pipeline is dropping spans:
+
+```promql
+# Alloy pipeline drops (should be 0)
+exporter_send_failed_spans_ratio_total
+receiver_refused_spans_ratio_total
+
+# Tempo drops (should be 0 unless rate limiting is intentional)
+tempo_receiver_refused_spans
+```
+
+If `tempo_receiver_refused_spans` is greater than 0, the application spans are being dropped due to rate limiting. Increase `max_traces_per_user` in the [override limits](/setup/configuration) if a higher ingest volume is required.
+
+## Step 4: Diagnose querying issues
+
+If traces are being ingested but cannot be found, check the query-frontend logs:
+
+```bash
+kubectl logs -f pod/query-frontend-xxxxx -c query-frontend
+```
+
+Look for these errors:
+
+| Error | Possible cause |
+|---|---|
+| `no org id` | Multi-tenancy is enabled but `X-Scope-OrgID` is not set |
+| `could not dial 10.X.X.X:3200 connection refused` | Querier not connected |
+| `tenant-id not found` | Data source not sending tenant header |
+
+Check that queriers are connected to the query frontend:
+
+```promql
+# Should be > 0
+cortex_query_frontend_connected_clients
+```
+
+If queriers are not connected, verify the querier configuration:
+
+```yaml
+querier:
+  frontend_worker:
+    frontend_address: query-frontend-discovery.default.svc.cluster.local:9095
+```
+
+  </Accordion>
+
+  <Accordion title="Distributor refusing spans (pusher failed to consume trace data)">
+
+The most common cause is rate limits being exceeded.
+
+## Diagnose
+
+Enable logging of discarded spans to identify what is being dropped and why:
+
+```yaml
+distributor:
+  log_discarded_spans:
+    enabled: true
+    include_all_attributes: false  # set true for more verbose logs
+```
+
+Discarded spans appear in the logs as:
+
+```
+level=info ts=2024-08-19T16:06:25.880Z caller=distributor.go:767 msg=discarded spanid=c2ebe710d2e2ce7a traceid=bd63605778e3dbe935b05e6afd291006
+```
+
+## Rate limits exceeded
+
+If spans are refused due to rate limits, you will see distributor logs like:
+
+```
+msg="pusher failed to consume trace data" err="rpc error: code = ResourceExhausted desc = RATE_LIMITED: ingestion rate limit (15000000 bytes) exceeded while adding 10 bytes"
+```
+
+And the metric `tempo_discarded_spans_total` will be incrementing with a `reason` label explaining why.
+
+**Solution:** Increase the ingestion rate limits in your overrides configuration:
+
+```yaml
+overrides:
+  defaults:
+    ingestion:
+      rate_limit_bytes: 30000000   # 30 MB/s
+      burst_size_bytes: 40000000   # 40 MB burst
+```
+
+## Client reset connection
+
+```
+msg="pusher failed to consume trace data" err="context canceled"
+```
+
+This means the client closed the connection before the distributor could process the request. This must be fixed on the client side. Use `include_all_attributes: true` to help identify which clients are causing the issue.
+
+  </Accordion>
+
+  <Accordion title="Query returns no results or is slow">
+
+## Search time range
+
+Verify the time range used in the query. Live-stores only serve recent data. Older traces are served from blocks built by the block-builder. If a trace was ingested but the block-builder has not yet flushed blocks to the backend, the trace may temporarily appear unavailable.
+
+Check block-builder health:
+
+```promql
+# Blocks flushed to backend
+tempo_block_builder_flushed_blocks
+
+# Fetch errors from Kafka
+tempo_block_builder_fetch_errors_total
+```
+
+## Too many jobs in the queue
+
+Errors like `queue doesn't have room for 100 jobs` or `failed to add a job to work queue` indicate a large blocklist and possible compaction issues.
+
+**Diagnose:**
+
+```promql
+# > 0 means compaction worker is running
+tempodb_compaction_bytes_written_total
+
+# > 0 means errors during compaction - check worker logs
+tempodb_compaction_errors_total
+```
+
+**Solutions:**
+
+- Verify the backend worker has `LIST`, `GET`, `PUT`, and `DELETE` permissions on the bucket.
+- Check and adjust the following compaction configuration:
+
+```yaml
+storage:
+  trace:
+    pool:
+      max_workers: 100    # parallel workers for backend queries
+      queue_depth: 10000  # depth of the job queue
+```
+
+## TraceQL syntax errors
+
+Verify your TraceQL query syntax. Use the `tempo-cli query api search` command to test queries against the API:
+
+```bash
+tempo-cli query api search localhost:3200 '{status = error}' now-1h now
+```
+
+## Empty service name or span name dropdowns
+
+The `max_bytes_per_tag_values_query` limit causes empty results when the response exceeds the configured size. Reduce tag cardinality or increase the limit:
+
+```yaml
+overrides:
+  defaults:
+    read:
+      max_bytes_per_tag_values_query: 50000000  # 50MB
+```
+
+  </Accordion>
+
+  <Accordion title="Response larger than the max">
+
+The error `response larger than the max (<size> vs <limit>)` typically occurs in the query path, between the querier and query frontend.
+
+## Increase gRPC message size limits
+
+Increase the gRPC message size limit in the `server` block. This setting is not synchronized across components; you may need to increase it in multiple components.
+
+```yaml
+server:
+  grpc_server_max_recv_msg_size: 104857600   # 100MB
+  grpc_server_max_send_msg_size: 104857600   # 100MB
+```
+
+## Querier frontend worker
+
+```yaml
+querier:
+  frontend_worker:
+    grpc_client_config:
+      max_send_msg_size: 104857600  # 100MB
+```
+
+## Ingestion message size
+
+```yaml
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          max_recv_msg_size_mib: 64
+```
+
+  </Accordion>
+
+  <Accordion title="High memory usage (out-of-memory errors)">
+
+## Large attributes
+
+Spans with very large attribute values (10 KB or more) can spike memory usage in queriers, query-frontends, live-stores, and the metrics-generator when they are encountered.
+
+Common sources of large attributes:
+
+- HTTP request/response bodies (`http.request.body`, `http.response.body`)
+- Large headers (`http.request.header.*`)
+- Full SQL statements (`db.statement`, `db.query.text`)
+- Message bodies from queues
+
+**Solution:** Limit the maximum allowable attribute size using `max_attribute_bytes`. Keys and values exceeding the limit are truncated before storage.
+
+```yaml
+overrides:
+  defaults:
+    ingestion:
+      max_attribute_bytes: 2048  # 2KB (default)
+```
+
+Use `tempo_distributor_attributes_truncated_total` to track how many attributes are being truncated.
+
+## Large traces
+
+Long-running or high-span-count traces (100K–1M spans) spike memory in all components that process or serve the trace.
+
+**Solution:** Configure a `max_bytes_per_trace` limit. Start with 15 MB and increase as needed. The maximum recommended limit is 60 MB.
+
+```yaml
+overrides:
+  defaults:
+    global:
+      max_bytes_per_trace: 15000000  # 15MB (~50K spans at 300 bytes/span)
+```
+
+Per-tenant:
+
+```yaml
+overrides:
+  "tenant123":
+    global:
+      max_bytes_per_trace: 1.5e+07  # 15MB
+```
+
+<Note>
+`max_bytes_per_trace` and related trace size limits are enforced asynchronously by the live-store and block-builder. They do not cause the distributor to reject spans at ingestion time — traces that exceed limits are discarded downstream.
+</Note>
+
+If you have long-running batch job traces, consider using span links to break them apart into smaller traces.
+
+  </Accordion>
+
+  <Accordion title="Storage and S3 permission errors">
+
+## S3 permissions
+
+The Tempo backend worker requires `LIST`, `GET`, `PUT`, and `DELETE` permissions. If compaction is failing, the most common cause is missing `PUT` or `DELETE` permissions.
+
+Required IAM actions:
+
+```json
+{
+  "Action": [
+    "s3:PutObject",
+    "s3:GetObject",
+    "s3:ListBucket",
+    "s3:DeleteObject",
+    "s3:GetObjectTagging",
+    "s3:PutObjectTagging"
+  ]
+}
+```
+
+Check `tempodb_compaction_errors_total` for errors and review worker logs for specific permission denied messages.
+
+## GCS authentication
+
+Verify that `GOOGLE_APPLICATION_CREDENTIALS` is set correctly and that the service account has the required IAM roles:
+
+- `storage.objects.create`
+- `storage.objects.delete`
+- `storage.objects.get`
+- `storage.buckets.get`
+- `storage.objects.list`
+
+When using Workload Identity on GKE, ensure the Kubernetes service account is annotated with the GCP service account and that IAM binding is configured.
+
+## Azure DNS and polling failures
+
+If you see DNS failures like:
+
+```
+reading storage container: Head "https://<account>.blob.core.windows.net/...": dial tcp: lookup <account>.blob.core.windows.net on 10.0.0.10:53: dial udp 10.0.0.10:53: operation was canceled
+```
+
+Try increasing `blocklist_poll_jitter_ms` and setting `blocklist_poll_tenant_index_builders` to `1`:
+
+```yaml
+storage:
+  trace:
+    blocklist_poll_tenant_index_builders: 1
+    blocklist_poll_jitter_ms: 500
+```
+
+## Compaction backlog
+
+A large blocklist causes long query times and can overwhelm the job queue. Diagnose a compaction backlog:
+
+1. Use `tempo-cli list compaction-summary -c ./tempo.yaml single-tenant` to see blocks by compaction level.
+2. Check `tempodb_compaction_bytes_written_total` — if this is 0, compaction is not running.
+3. Check `tempodb_compaction_errors_total` and worker logs for errors.
+4. Verify backend worker permissions.
+
+Adjust compaction parameters to handle the backlog:
+
+```yaml
+compaction:
+  max_block_bytes: 107374182400    # 100GB max block size
+  compaction_window: 1h            # group blocks from this time window
+  max_time_per_tenant: 5m          # time limit per tenant per compaction cycle
+  compaction_cycle: 30s            # how often to run compaction
+```
+
+  </Accordion>
+
+  <Accordion title="Bad blocks (corrupted block errors)">
+
+Queries failing with an error like:
+
+```
+error querying store in Querier.FindTraceByID: error using pageFinder (1, 5927cbfb-aabe-48b2-9df5-f4c3302d915f): ...
+```
+
+This indicates a corrupted block in the backend.
+
+## How blocks become corrupted
+
+Blocks are created by the block-builder with deterministic IDs and are only made live once `meta.json` is written to object storage. In rare cases, object storage may acknowledge a write that is not fully persisted, or data files may be corrupted during upload.
+
+## Removing a bad block
+
+Identify the bad block ID from the error message and delete it from object storage. The block is located at:
+
+```
+<tenant-id>/<block-id>
+```
+
+After deletion, the block-builder will replay from Kafka and rebuild any data that has not been committed to object storage yet. If available, you can restore the block from a backup instead.
+
+  </Accordion>
+</AccordionGroup>
+
+## Useful diagnostic commands
+
+```bash
+# Check what blocks exist for a tenant
+tempo-cli list blocks -c ./tempo.yaml single-tenant
+
+# Find a specific trace across all blocks
+tempo-cli query trace-id f1cfe82a8eef933b single-tenant
+
+# Get a summary of bloom filter cache usage
+tempo-cli list cache-summary -c ./tempo.yaml single-tenant
+
+# Search for traces with error spans
+tempo-cli query api search localhost:3200 '{status = error}' now-1h now
+```
+
+## Further reading
+
+- [Tempo runbook](https://github.com/grafana/tempo/blob/main/operations/tempo-mixin/runbook.md) — alert remediation steps
+- [Monitoring Tempo](/operations/monitoring) — key metrics to watch
+- [tempo-cli reference](/operations/tempo-cli) — full CLI command reference
+- [Overrides configuration](/setup/configuration) — ingestion and query limits

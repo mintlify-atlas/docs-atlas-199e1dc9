@@ -1,0 +1,265 @@
+---
+title: TraceQL query editor
+description: Write and run TraceQL queries in Grafana Explore using the query editor, query builder, and service graph view for the Tempo data source.
+keywords: [traceql, query editor, grafana, explore, tempo data source]
+---
+
+# TraceQL query editor
+
+The Tempo data source in Grafana provides a query editor for writing and running TraceQL queries. You can use it in Grafana Explore to search for traces, investigate errors, and explore service relationships.
+
+Query results can stream to the client, so you can see matching traces as they are found before the entire query completes.
+
+<Note>
+You can also explore tracing data without writing queries using [Traces Drilldown](https://grafana.com/docs/grafana/latest/explore/simplified-exploration/traces/), Grafana's no-code interface for trace investigation.
+</Note>
+
+## Access the query editor
+
+<Steps>
+  <Step title="Open Grafana Explore">
+    In your Grafana instance, navigate to **Explore** from the left sidebar (compass icon) or press `x` as a keyboard shortcut.
+  </Step>
+  <Step title="Select the Tempo data source">
+    Use the data source dropdown at the top of the Explore page to select your Tempo data source.
+  </Step>
+  <Step title="Choose a query type">
+    Use the **Query type** tabs to switch between **Search** (query builder), **TraceQL** (code editor), and **Service Graph**.
+  </Step>
+  <Step title="Run your query">
+    Click **Run query** or press `Shift+Enter` to execute the query and view results.
+  </Step>
+</Steps>
+
+## Query types
+
+The Tempo query editor has three modes.
+
+<Tabs>
+  <Tab title="Search (query builder)">
+    The **Search** query builder provides drop-down menus and text fields to construct a TraceQL query without writing code. It is ideal if you are new to TraceQL or prefer a guided interface.
+
+    You can filter by:
+
+    - Service name
+    - Span name
+    - Duration (min/max)
+    - Status (ok, error, unset)
+    - Custom span and resource tags
+
+    The query builder translates your selections into a valid TraceQL query. You can switch to the TraceQL editor at any time to see or modify the generated query.
+  </Tab>
+  <Tab title="TraceQL editor">
+    The **TraceQL** editor is a code editor with syntax highlighting and autocomplete. It supports:
+
+    - Full TraceQL syntax for span selectors, pipelines, and structural operators
+    - Trace ID lookup — enter a trace ID directly to retrieve a specific trace
+    - Autocomplete for intrinsic fields, attribute scopes, operators, and functions
+    - Streaming results — matching traces appear as they are found
+
+    To look up a trace by ID, enter the trace ID directly into the query field:
+
+    ```text
+    4e5a3b2c1d0f9e8a7b6c5d4e3f2a1b0c
+    ```
+  </Tab>
+  <Tab title="Service Graph">
+    The **Service Graph** view displays a visual map of service relationships and RED metrics (rate, errors, duration).
+
+    Using the service graph you can:
+
+    - See request rates and error rates between services
+    - Identify services with high latency
+    - Click a service node to drill into traces for that service
+    - Filter by rate, error, and duration signals
+
+    The service graph requires the [service graph view](https://grafana.com/docs/tempo/latest/metrics-generator/service-graph-view/) to be configured in Tempo.
+  </Tab>
+</Tabs>
+
+## Write a TraceQL query
+
+Select the **TraceQL** query type to open the code editor.
+
+### Basic queries
+
+Type your query into the editor. Autocomplete suggests intrinsic fields, attribute names, and operators as you type.
+
+```traceql
+{ span:status = error }
+```
+
+```traceql
+{ resource.service.name = "frontend" && span:duration > 500ms }
+```
+
+### Pipeline queries
+
+Chain pipeline operators with `|` to aggregate results:
+
+```traceql
+{ span:status = error } | by(resource.service.name) | count() > 1
+```
+
+### Metrics queries
+
+Append a metrics function to generate a time-series visualization:
+
+```traceql
+{ span:status = error } | rate() by(resource.service.name)
+```
+
+When the query includes a metrics function, Grafana automatically renders a time-series panel instead of a trace list.
+
+## Visualizations
+
+Depending on your query type and configuration, results are displayed in different visualizations.
+
+<CardGroup cols={2}>
+  <Card title="Trace list" icon="list">
+    The default view for selection queries. Shows matching traces with their root service, root span name, duration, and start time. Click any trace to open the trace detail view.
+  </Card>
+  <Card title="Trace detail" icon="chart-gantt">
+    A Gantt-chart view showing all spans within a single trace. Displays span duration, attributes, events, and links. Click a span to see its full metadata.
+  </Card>
+  <Card title="Node graph" icon="diagram-project">
+    A graph visualization of the services and spans in a trace or a set of traces. Shows the call path and duration of each node.
+  </Card>
+  <Card title="Time series" icon="chart-line">
+    Rendered automatically when a metrics function (`rate()`, `count_over_time()`, etc.) is used. Supports line, bar, and other Grafana time-series panel types.
+  </Card>
+</CardGroup>
+
+## Example workflow: finding slow traces for a service
+
+This example walks through finding the slowest traces for the `checkout` service and investigating the root cause.
+
+<Steps>
+  <Step title="Find slow traces">
+    Start with a duration filter to find traces over 2 seconds:
+
+    ```traceql
+    { resource.service.name = "checkout" && trace:duration > 2s }
+    ```
+
+    Click **Run query**. The trace list shows matching traces sorted by time.
+  </Step>
+  <Step title="Narrow to errors">
+    Add a status filter to focus on traces that also contain an error:
+
+    ```traceql
+    { resource.service.name = "checkout" && trace:duration > 2s } >> { span:status = error }
+    ```
+
+    The `>>` (descendant) operator returns traces where the checkout service has a slow trace with a downstream error span.
+  </Step>
+  <Step title="Check which operation is slow">
+    Use `select()` to retrieve the span name alongside each result:
+
+    ```traceql
+    { resource.service.name = "checkout" && span:duration > 500ms } | select(span:name, span:duration)
+    ```
+  </Step>
+  <Step title="Measure the p99 latency trend">
+    Switch to a metrics query to see latency over time:
+
+    ```traceql
+    { resource.service.name = "checkout" } | quantile_over_time(span:duration, .99) by(span:name)
+    ```
+
+    Grafana renders a time-series panel. Each line represents a different span name within the checkout service.
+  </Step>
+  <Step title="Jump to an exemplar trace">
+    Add `with(exemplars=true)` to attach trace IDs to the time-series data points:
+
+    ```traceql
+    { resource.service.name = "checkout" } | quantile_over_time(span:duration, .99) by(span:name) with(exemplars=true)
+    ```
+
+    Click an exemplar marker on the chart to open the specific trace that contributed to that data point.
+  </Step>
+</Steps>
+
+## Streaming results
+
+When streaming is enabled in Tempo (`stream_over_http_enabled: true`), the query editor displays matching traces progressively as they are found, before the full query completes. This lets you begin investigating results from early-returning shards while the rest of the query runs.
+
+To check or enable streaming, refer to the [Tempo GRPC API documentation](https://grafana.com/docs/tempo/latest/api_docs/#tempo-grpc-api).
+
+## Metrics options
+
+When using the **Search** or **TraceQL** query type with a metrics function, the **Metrics options** panel appears below the query field. It exposes:
+
+- **Step** — the time interval for each data point in the time-series. Grafana sets a dynamic default based on the selected time range. You can override it (for example, `30s` or `1m`).
+
+To access Metrics options:
+
+<Steps>
+  <Step title="Select the Tempo data source in Explore">
+    Open Grafana Explore and choose your Tempo data source.
+  </Step>
+  <Step title="Write a metrics query">
+    Write a query that ends with a metrics function such as `| rate()` or `| count_over_time()`.
+  </Step>
+  <Step title="Expand Metrics options">
+    Click **Metrics options** below the query editor to reveal the **Step** input and other settings.
+  </Step>
+</Steps>
+
+## Use TraceQL in dashboards
+
+You can add TraceQL panels to any Grafana dashboard.
+
+<Steps>
+  <Step title="Add a new panel">
+    Open a dashboard and click **Add** → **Visualization**.
+  </Step>
+  <Step title="Select the Tempo data source">
+    In the panel's data source dropdown, choose your Tempo data source.
+  </Step>
+  <Step title="Write your query">
+    Enter a TraceQL query in the query editor. For trace list panels, use a standard selection query. For time-series panels, use a metrics query.
+  </Step>
+  <Step title="Choose a visualization type">
+    - For trace searches: use the **Traces** panel type.
+    - For metrics queries: use the **Time series** or **Stat** panel type.
+    - For service graphs: use the **Node graph** panel type.
+  </Step>
+</Steps>
+
+Refer to [Traces panel documentation](https://grafana.com/docs/grafana/latest/panels-visualizations/visualizations/traces/) for full panel configuration options.
+
+## Keyboard shortcuts and tips
+
+| Action | Shortcut |
+|---|---|
+| Run query | `Shift + Enter` |
+| Open Explore | `x` (from anywhere in Grafana) |
+| Split view (compare two queries) | Click **Split** in the Explore toolbar |
+
+<Tip>
+Use the **most_recent** hint to get the newest traces first when debugging a live incident:
+
+```traceql
+{ resource.service.name = "checkout" && span:status = error } with(most_recent=true)
+```
+</Tip>
+
+<Tip>
+You can look up a trace by ID directly in the TraceQL editor — just paste the trace ID into the query field and press **Run query**.
+</Tip>
+
+## Prerequisites and configuration
+
+- Grafana 10.4 or later (or Grafana Cloud)
+- A configured Tempo data source pointing at a running Tempo instance
+- For streaming: `stream_over_http_enabled: true` in Tempo configuration
+- For TraceQL metrics: TraceQL metrics enabled in Tempo (`query_frontend.metrics` configuration block)
+- For service graph: service graph metrics configured in the Tempo metrics generator
+
+Refer to [Configure the Tempo data source](https://grafana.com/docs/grafana/latest/datasources/tempo/configure-tempo-data-source/) for full setup instructions.
+
+## Related resources
+
+- [TraceQL query language](/traceql/query-language) — Full language reference for span selectors, operators, and pipelines
+- [TraceQL metrics queries](/traceql/metrics-queries) — Generate time-series from traces with `rate()`, `quantile_over_time()`, and more

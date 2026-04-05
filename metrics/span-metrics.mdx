@@ -1,0 +1,430 @@
+---
+title: "Span metrics"
+description: "Span metrics generate RED (Rate, Errors, Duration) Prometheus metrics from every span in your traces, providing automatic out-of-the-box observability with trace exemplar linking."
+keywords: ["tempo", "span metrics", "RED metrics", "exemplars", "prometheus", "histogram", "cardinality", "tracing"]
+---
+
+# Span metrics
+
+Span metrics are RED (Rate, Errors, Duration) metrics derived automatically from every span that Tempo ingests. They are produced by the `span-metrics` processor inside the metrics-generator and remote-written to a Prometheus-compatible backend.
+
+Span metrics are particularly valuable when your system already has distributed tracing but does not yet have dedicated application metrics. You get immediate RED metrics from your tracing pipeline — no additional instrumentation required.
+
+Even if you already have metrics, span metrics provide deeper application-level insight by exposing per-operation telemetry as far as tracing propagates through your services.
+
+## Generated metrics
+
+The span-metrics processor exports three metrics:
+
+| Metric | Type | Default labels | Description |
+|---|---|---|---|
+| `traces_spanmetrics_latency` | Histogram | `service`, `span_name`, `span_kind`, `status_code` | Distribution of span durations |
+| `traces_spanmetrics_calls_total` | Counter | `service`, `span_name`, `span_kind`, `status_code` | Total number of spans (requests) |
+| `traces_spanmetrics_size_total` | Counter | `service`, `span_name`, `span_kind`, `status_code` | Total size of ingested spans in bytes |
+
+### Default labels
+
+Every span metric series carries these intrinsic labels by default:
+
+| Label | Values | Description |
+|---|---|---|
+| `service` | _(service name from resource)_ | The name of the service that generated the span |
+| `span_name` | _(span name)_ | The unique name of the span operation |
+| `span_kind` | `SPAN_KIND_SERVER`, `SPAN_KIND_CLIENT`, `SPAN_KIND_INTERNAL`, `SPAN_KIND_PUBLISHER`, `SPAN_KIND_CONSUMER` | The type of span |
+| `status_code` | `STATUS_CODE_UNSET`, `STATUS_CODE_OK`, `STATUS_CODE_ERROR` | The outcome of the span |
+
+Optional labels (require explicit configuration):
+
+| Label | How to enable |
+|---|---|
+| `status_message` | `intrinsic_dimensions.status_message: true` |
+| `job` | `enable_target_info: true` |
+| `instance` | `enable_target_info: true` and `enable_instance_label: true` |
+
+## Configuration
+
+### Minimal setup
+
+Enable the span-metrics processor for all tenants with default settings:
+
+```yaml
+metrics_generator:
+  processor:
+    span_metrics:
+      histogram_buckets: [0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128,
+                          0.256, 0.512, 1.024, 2.048, 4.096, 8.192, 16.384]
+  storage:
+    path: /var/tempo/generator/wal
+    remote_write:
+      - url: http://prometheus:9090/api/v1/write
+        send_exemplars: true
+
+overrides:
+  defaults:
+    metrics_generator:
+      processors:
+        - span-metrics
+```
+
+### Full configuration reference
+
+```yaml
+metrics_generator:
+  processor:
+    span_metrics:
+      # Histogram bucket boundaries for traces_spanmetrics_latency (seconds)
+      histogram_buckets: [0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128,
+                          0.256, 0.512, 1.024, 2.048, 4.096, 8.192, 16.384]
+
+      # Control which intrinsic dimensions are included
+      intrinsic_dimensions:
+        service: true
+        span_name: true
+        span_kind: true
+        status_code: true
+        status_message: false  # high cardinality — disabled by default
+
+      # Promote span/resource attributes to metric labels by name
+      dimensions:
+        - http.method
+        - deployment.environment
+
+      # Rename attributes or combine multiple attributes into a single label
+      dimension_mappings:
+        - name: env
+          source_labels: ["deployment.environment"]
+        - name: service_instance
+          source_labels: ["service.name", "service.namespace", "service.version"]
+          join: "/"
+
+      # Emit traces_target_info metric with all resource attributes
+      enable_target_info: false
+
+      # Exclude specific resource attributes from traces_target_info
+      target_info_excluded_dimensions:
+        - telemetry.sdk.version
+        - process.runtime.version
+
+      # Include instance label when enable_target_info is true
+      enable_instance_label: true
+
+      # Span attribute used as a multiplier for sampled traces
+      span_multiplier_key: ""
+
+      # Extract multiplier from W3C tracestate probability threshold
+      enable_tracestate_span_multiplier: false
+
+      # Filter spans in/out of metrics generation
+      filter_policies: []
+```
+
+## Enabling individual metric types
+
+Instead of enabling all three metrics at once, you can enable individual subprocessors to control which metric types are written:
+
+```yaml
+overrides:
+  defaults:
+    metrics_generator:
+      processors:
+        - span-metrics-latency   # traces_spanmetrics_latency histogram only
+        - span-metrics-count     # traces_spanmetrics_calls_total counter only
+        # span-metrics-size omitted — size counter not written
+```
+
+This is useful for reducing remote write volume when you only need a subset of metrics.
+
+## Custom dimensions
+
+### Adding span attributes as labels
+
+Use `dimensions` to promote span or resource attributes to metric labels. Attribute names are sanitized (dots replaced with underscores) for Prometheus compatibility:
+
+```yaml
+metrics_generator:
+  processor:
+    span_metrics:
+      dimensions:
+        - http.method           # becomes label: http_method
+        - deployment.environment # becomes label: deployment_environment
+```
+
+<Note>
+If a custom dimension name conflicts with an intrinsic dimension (for example, `status_code`), the custom dimension label is prefixed with double underscores: `__status_code`.
+</Note>
+
+### Renaming attributes with dimension_mappings
+
+Use `dimension_mappings` to rename a span attribute to a different label name, or to combine multiple attributes into a single composite label:
+
+<Tabs>
+  <Tab title="Rename a single attribute">
+    ```yaml
+    metrics_generator:
+      processor:
+        span_metrics:
+          dimension_mappings:
+            - name: env
+              source_labels: ["deployment.environment"]
+              # Result: label env="production" instead of deployment_environment="production"
+    ```
+  </Tab>
+  <Tab title="Combine multiple attributes">
+    ```yaml
+    metrics_generator:
+      processor:
+        span_metrics:
+          dimension_mappings:
+            - name: service_instance
+              source_labels: ["service.name", "service.namespace", "service.version"]
+              join: "/"
+              # Result: service_instance="myapp/platform/v1.2.3"
+    ```
+  </Tab>
+</Tabs>
+
+<Warning>
+The `source_labels` field must contain the **original span or resource attribute names with dots** (for example, `deployment.environment`), not the sanitized Prometheus label names (`deployment_environment`). Using sanitized names will result in missing labels.
+</Warning>
+
+**When to use `dimensions` vs `dimension_mappings`:**
+
+- Use `dimensions` when you want to add attributes as labels using their sanitized attribute names.
+- Use `dimension_mappings` when you want a custom label name or need to combine multiple attributes. You do not need to also list the same attributes in `dimensions`.
+
+### Disabling intrinsic dimensions
+
+Reduce cardinality by disabling intrinsic dimensions you do not need:
+
+```yaml
+metrics_generator:
+  processor:
+    span_metrics:
+      intrinsic_dimensions:
+        service: true
+        span_name: true
+        span_kind: false    # Disable span_kind to reduce series count
+        status_code: true
+        status_message: false
+```
+
+## Exemplars
+
+Exemplars link individual Prometheus metric data points back to the trace that caused them. The metrics-generator automatically attaches a trace ID exemplar to each histogram observation when `send_exemplars: true` is set on the remote write endpoint:
+
+```yaml
+metrics_generator:
+  storage:
+    remote_write:
+      - url: http://prometheus:9090/api/v1/write
+        send_exemplars: true
+```
+
+In Grafana, exemplars appear as diamond markers on histogram time series. Clicking a marker opens the associated trace in the Tempo data source — connecting a latency spike directly to the trace that caused it.
+
+The trace ID label name used in exemplars defaults to `traceID`. You can customize this per-tenant:
+
+```yaml
+overrides:
+  defaults:
+    metrics_generator:
+      trace_id_label_name: traceID  # default; change to match your Prometheus/OTEL convention
+```
+
+<Tip>
+Configure the Tempo data source in Grafana alongside your Prometheus data source. Grafana uses the exemplar trace ID to automatically cross-link from metric panels to trace details.
+</Tip>
+
+## Filter policies
+
+Filter policies control which spans are processed into metrics. Policies are evaluated in order and support `strict` and `regex` match types.
+
+Three policy types are available:
+
+- **`include`** — A span must match ALL include policies to be processed (logical AND).
+- **`include_any`** — A span matching ANY `include_any` policy is immediately included, bypassing `include` requirements (logical OR).
+- **`exclude`** — A span matching ANY exclude policy is rejected, even if it previously matched an include policy.
+
+### Filter by span kind
+
+```yaml
+metrics_generator:
+  processor:
+    span_metrics:
+      filter_policies:
+        - include:
+            match_type: strict
+            attributes:
+              - key: kind
+                value: SPAN_KIND_SERVER
+```
+
+Only server spans contribute to metrics; client and internal spans are ignored.
+
+### Filter by resource attribute
+
+When filtering on non-intrinsic attributes, prefix the attribute name with its scope (`resource.` or `span.`) to avoid ambiguity:
+
+```yaml
+metrics_generator:
+  processor:
+    span_metrics:
+      filter_policies:
+        - include:
+            match_type: strict
+            attributes:
+              - key: resource.location
+                value: earth
+```
+
+### Complex policy example
+
+```yaml
+metrics_generator:
+  processor:
+    span_metrics:
+      filter_policies:
+        # Include only spans from EU production environments
+        - include:
+            match_type: regex
+            attributes:
+              - key: resource.location
+                value: eu-.*
+        # Exception: always include INTERNAL spans from auth-service
+        - include_any:
+            match_type: strict
+            attributes:
+              - key: kind
+                value: SPAN_KIND_INTERNAL
+              - key: resource.service.name
+                value: auth-service
+        # Exclude development tier spans
+        - exclude:
+            match_type: regex
+            attributes:
+              - key: resource.tier
+                value: dev-.*
+```
+
+Intrinsic fields available for filtering: `name`, `status` (code), and `kind`. All five `span_kind` values are valid filter targets: `SPAN_KIND_SERVER`, `SPAN_KIND_CLIENT`, `SPAN_KIND_INTERNAL`, `SPAN_KIND_PRODUCER`, `SPAN_KIND_CONSUMER`.
+
+## Sampled traces
+
+If you use a ratio-based sampler, raw span counts will under-represent true request rates. Two options are available to compensate:
+
+<Tabs>
+  <Tab title="Custom span attribute">
+    Attach the sample ratio as a span attribute and configure the metrics-generator to use it as a multiplier:
+
+    ```yaml
+    metrics_generator:
+      processor:
+        span_metrics:
+          span_multiplier_key: "X-SampleRatio"
+    ```
+
+    The sampler must set the `X-SampleRatio` attribute on each sampled span with the inverse of the sampling probability (for example, `10.0` for a 1-in-10 sampler).
+  </Tab>
+  <Tab title="W3C tracestate threshold">
+    If your sampler records the sampling probability in the W3C tracestate header using the OpenTelemetry `th` (threshold) subkey, enable automatic extraction:
+
+    ```yaml
+    metrics_generator:
+      processor:
+        span_metrics:
+          enable_tracestate_span_multiplier: true
+    ```
+
+    If the tracestate header is absent or malformed, the processor falls back to the `span_multiplier_key` attribute approach.
+  </Tab>
+</Tabs>
+
+## Cardinality considerations
+
+Active series grow with the number of unique label combinations. The key factors are:
+
+1. **Service × span name combinations** — the primary driver of cardinality. Each unique `(service, span_name)` pair creates at least one series per metric.
+2. **Span kind** — five possible values, bounded impact.
+3. **Status code** — three possible values, bounded impact.
+4. **Custom dimensions** — multiplies existing series by the number of distinct values for each added attribute.
+
+<Warning>
+The `status_message` intrinsic dimension is disabled by default because span status messages can contain arbitrary strings, causing unbounded cardinality growth. Only enable it if you control the set of status message values in your services.
+</Warning>
+
+### Estimating active series before writing
+
+Use dry-run mode to measure estimated active series without remote-writing any data:
+
+```yaml
+overrides:
+  defaults:
+    metrics_generator:
+      disable_collection: true
+```
+
+Monitor `tempo_metrics_generator_registry_active_series` on your Tempo instances. If the active series limit is already reached and the metric is capped, use `tempo_metrics_generator_registry_active_series_demand_estimate` (HyperLogLog approximation) to see true demand.
+
+### Setting series limits
+
+```yaml
+overrides:
+  defaults:
+    metrics_generator:
+      max_active_series: 100000
+```
+
+When the limit is reached, new series are not created but existing series continue to receive updates.
+
+## Using span metrics in Grafana dashboards
+
+<Steps>
+  <Step title="Configure the Prometheus data source">
+    Add the Prometheus instance that receives span metrics as a data source in Grafana (**Connections → Data sources → Add data source → Prometheus**).
+  </Step>
+  <Step title="Configure the Tempo data source">
+    Add your Tempo instance as a data source. Under **Additional settings → Trace to metrics**, link the Tempo data source to your Prometheus data source so Grafana can cross-reference traces and metrics.
+  </Step>
+  <Step title="Build a RED dashboard">
+    Use the following example queries as a starting point for a service dashboard:
+
+    ```promql
+    # Request rate per service and operation
+    sum by (service, span_name) (
+      rate(traces_spanmetrics_calls_total[5m])
+    )
+
+    # Error rate per service
+    sum by (service) (
+      rate(traces_spanmetrics_calls_total{status_code="STATUS_CODE_ERROR"}[5m])
+    )
+    /
+    sum by (service) (
+      rate(traces_spanmetrics_calls_total[5m])
+    )
+
+    # 99th-percentile latency per service and operation
+    histogram_quantile(0.99,
+      sum by (service, span_name, le) (
+        rate(traces_spanmetrics_latency_bucket[5m])
+      )
+    )
+    ```
+  </Step>
+  <Step title="Enable exemplars in panel settings">
+    In your Grafana time series panel, open **Panel options → Data links** and enable **Show exemplars**. Exemplar markers appear on the chart; clicking one opens the linked trace in Tempo.
+  </Step>
+</Steps>
+
+### Native histograms
+
+For higher-resolution latency data without a fixed bucket configuration, enable native histograms on a per-tenant basis:
+
+```yaml
+overrides:
+  defaults:
+    metrics_generator:
+      generate_native_histograms: both  # write both classic and native histograms
+```
+
+Update your Grafana dashboard queries to use the native histogram query functions once your Prometheus or Mimir backend is configured to ingest them.

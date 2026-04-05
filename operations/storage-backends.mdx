@@ -1,0 +1,377 @@
+---
+title: "Storage backends"
+description: "Configure object storage backends for Grafana Tempo, including AWS S3, Google Cloud Storage, Azure Blob Storage, and local filesystem."
+---
+
+# Storage backends
+
+Tempo requires only object storage to operate. Unlike many distributed systems, Tempo does not need a separate index or metadata store — all trace data is written directly to a single object storage bucket using a columnar format (Apache Parquet).
+
+Supported backends:
+
+- **Amazon S3** (and S3-compatible endpoints such as MinIO)
+- **Google Cloud Storage (GCS)**
+- **Azure Blob Storage**
+- **Local filesystem** — development and single-node use only
+
+<Warning>
+Local filesystem storage is not suitable for production. A local backend cannot correctly retrieve traces in a distributed deployment unless all components share the same disk. Use object storage for all production workloads.
+</Warning>
+
+## Supported backends
+
+<Tabs>
+  <Tab title="AWS S3">
+
+### AWS S3
+
+Tempo supports the following authentication methods for S3:
+
+- AWS environment variables `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`
+- Static `access_key` and `secret_key` in the configuration file
+- MinIO environment variables `MINIO_ACCESS_KEY` and `MINIO_SECRET_KEY`
+- AWS shared credentials configuration file
+- AWS IAM (IRSA via WebIdentity, EC2 instance role)
+- AWS EKS Pod Identity
+
+#### Required IAM permissions
+
+The following IAM policy shows the minimal permissions required by Tempo. The bucket must already exist.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "TempoPermissions",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:GetObject",
+        "s3:ListBucket",
+        "s3:DeleteObject",
+        "s3:GetObjectTagging",
+        "s3:PutObjectTagging"
+      ],
+      "Resource": ["arn:aws:s3:::<bucketname>/*", "arn:aws:s3:::<bucketname>"]
+    }
+  ]
+}
+```
+
+<Tip>
+A lifecycle policy that deletes incomplete multipart uploads after one day is recommended to prevent orphaned partial uploads from accumulating.
+</Tip>
+
+#### Configuration with static credentials
+
+```yaml
+storage:
+  trace:
+    backend: s3
+    s3:
+      bucket: tempo-traces
+      endpoint: s3.dualstack.us-east-2.amazonaws.com
+      region: us-east-2
+      access_key: <your-access-key>
+      secret_key: <your-secret-key>
+```
+
+#### Configuration with IAM role (no static credentials)
+
+When running on EC2 or EKS with IRSA/Pod Identity, omit `access_key` and `secret_key`. Tempo uses the AWS credential chain automatically.
+
+```yaml
+storage:
+  trace:
+    backend: s3
+    s3:
+      bucket: tempo-traces
+      endpoint: s3.dualstack.us-east-2.amazonaws.com
+      region: us-east-2
+```
+
+#### Hedged requests
+
+S3 supports hedged requests to reduce long-tail read latency. A duplicate request is issued after a configured delay, and Tempo uses whichever response arrives first.
+
+```yaml
+storage:
+  trace:
+    backend: s3
+    s3:
+      bucket: tempo-traces
+      endpoint: s3.dualstack.us-east-2.amazonaws.com
+      hedge_requests_at: 500ms   # issue a second request if first takes longer than this
+      hedge_requests_up_to: 2    # maximum number of parallel requests including the original
+```
+
+  </Tab>
+  <Tab title="Google Cloud Storage">
+
+### Google Cloud Storage
+
+Tempo supports the following authentication methods for GCS:
+
+- `GOOGLE_APPLICATION_CREDENTIALS` environment variable pointing to a service account key file
+- Google Cloud Platform Workload Identity (recommended for GKE)
+
+#### Required IAM permissions
+
+The service account must be assigned to the bucket and have the following IAM roles:
+
+- `storage.objects.create`
+- `storage.objects.delete`
+- `storage.objects.get`
+- `storage.buckets.get`
+- `storage.objects.list`
+
+#### Configuration
+
+```yaml
+storage:
+  trace:
+    backend: gcs
+    gcs:
+      bucket_name: tempo-traces
+      # Optional: nest objects in a shared bucket using a prefix
+      # prefix: my-team/tempo
+      chunk_buffer_size: 10_000_000  # 10MB read buffer, default
+      list_blocks_concurrency: 3     # parallel list calls
+```
+
+#### Hedged requests
+
+```yaml
+storage:
+  trace:
+    backend: gcs
+    gcs:
+      bucket_name: tempo-traces
+      hedge_requests_at: 500ms
+      hedge_requests_up_to: 2
+```
+
+  </Tab>
+  <Tab title="Azure Blob Storage">
+
+### Azure Blob Storage
+
+Tempo supports the following authentication methods for Azure:
+
+- Shared key (`storage_account_key`)
+- Managed Identity (system or user-assigned): set `use_managed_identity: true`
+- Azure Workload Identity (federated token): set `use_federated_token: true`
+
+#### Configuration (monolithic mode with shared key)
+
+```yaml
+tempo:
+  storage:
+    trace:
+      backend: azure
+      azure:
+        container_name: tempo-traces
+        storage_account_name: mystorageaccount
+        storage_account_key: ${STORAGE_ACCOUNT_ACCESS_KEY}
+
+  extraArgs:
+    config.expand-env: true
+  extraEnv:
+    - name: STORAGE_ACCOUNT_ACCESS_KEY
+      valueFrom:
+        secretKeyRef:
+          name: my-secret
+          key: STORAGE_ACCOUNT_ACCESS_KEY
+```
+
+#### Configuration (Azure Workload Identity)
+
+```yaml
+tempo:
+  storage:
+    trace:
+      backend: azure
+      azure:
+        container_name: tempo-traces
+        storage_account_name: mystorageaccount
+        use_federated_token: true
+```
+
+#### Configuration (distributed mode)
+
+In distributed mode, the storage configuration is applied at the root and `extraArgs`/`extraEnv` must be added to each component.
+
+```yaml
+storage:
+  trace:
+    backend: azure
+    azure:
+      container_name: tempo-traces
+      storage_account_name: stgappgeneraluks
+      storage_account_key: ${STORAGE_ACCOUNT_ACCESS_KEY}
+
+distributor:
+  extraArgs:
+    - "-config.expand-env=true"
+  extraEnv:
+    - name: STORAGE_ACCOUNT_ACCESS_KEY
+      valueFrom:
+        secretKeyRef:
+          name: tempo-traces-stg-key
+          key: tempo-traces-key
+
+querier:
+  extraArgs:
+    - "-config.expand-env=true"
+  extraEnv:
+    - name: STORAGE_ACCOUNT_ACCESS_KEY
+      valueFrom:
+        secretKeyRef:
+          name: tempo-traces-stg-key
+          key: tempo-traces-key
+```
+
+<Note>
+In distributed mode, `extraArgs` and `extraEnv` must be applied to all of: `distributor`, `blockBuilder`, `liveStore`, `querier`, `queryFrontend`, `backendScheduler`, and `backendWorker`.
+</Note>
+
+#### Azure blocklist polling
+
+If you experience issues with blocklist polling on Azure, try setting `blocklist_poll_tenant_index_builders` to `1` and increasing `blocklist_poll_jitter_ms`:
+
+```yaml
+storage:
+  trace:
+    blocklist_poll_tenant_index_builders: 1
+    blocklist_poll_jitter_ms: 500
+```
+
+  </Tab>
+  <Tab title="Local filesystem">
+
+### Local filesystem
+
+Local storage is intended for development and single-node deployments only.
+
+<Warning>
+Local storage does not work correctly in distributed deployments unless all components share the same filesystem. It is not recommended for production.
+</Warning>
+
+```yaml
+storage:
+  trace:
+    backend: local
+    local:
+      path: /var/tempo/traces
+```
+
+At Grafana Labs, SSDs are used when running Tempo with local storage. Hard drives have not been tested.
+
+You can estimate storage requirements as:
+
+```
+ingested_bytes_per_day × retention_days = stored_bytes
+```
+
+You cannot use both local and object storage in the same Tempo deployment.
+
+  </Tab>
+</Tabs>
+
+## Write-ahead log (WAL)
+
+Tempo uses a write-ahead log to buffer incoming traces before they are flushed to object storage. The WAL protects against data loss on ingester failure.
+
+```yaml
+storage:
+  trace:
+    wal:
+      # Path to the WAL directory. Must be set.
+      path: /var/tempo/wal
+
+      # Allow spans up to this duration in the past or future to adjust the block
+      # start/end time. Spans outside this range are still stored but do not extend the
+      # block time window. Default is unset.
+      ingestion_time_range_slack: 2m
+```
+
+The block-builder consumes data from the WAL (via Kafka in distributed mode) and produces blocks for long-term object storage. The WAL is cleaned up after blocks are successfully flushed.
+
+## Storage block configuration
+
+The `block` section controls how Tempo formats and sizes individual storage blocks.
+
+```yaml
+storage:
+  trace:
+    block:
+      # Block format version. Default: vParquet4
+      version: vParquet4
+
+      # Bloom filter false positive rate. Lower values create larger filters
+      # but produce fewer false positives. Default: 0.01
+      bloom_filter_false_positive: 0.01
+
+      # Maximum size of each bloom filter shard. Default: 100KiB
+      bloom_filter_shard_size_bytes: 102400
+
+      # Number of bytes per search page. Default: 1MiB
+      search_page_size_bytes: 1048576
+
+      # Lower bound estimate for bytes per Parquet row group.
+      # Lower values create larger footers but are easier to shard. Default: 100MB
+      parquet_row_group_size_bytes: 104857600
+```
+
+## Compaction
+
+Compaction merges small blocks into larger ones and enforces retention. It is performed by the backend-worker.
+
+```yaml
+# In compaction config (used by backend_scheduler and backend_worker):
+compaction:
+  # How long to retain blocks. Default: 336h (14 days)
+  block_retention: 336h
+
+  # How long to keep compacted blocks before deletion. Default: 1h
+  compacted_block_retention: 1h
+
+  # Time window for grouping blocks into a single compaction. Default: 1h
+  compaction_window: 1h
+
+  # Maximum size of a compacted block in bytes. Default: 100GB
+  max_block_bytes: 107374182400
+
+  # Time between compaction cycles. Default: 30s
+  compaction_cycle: 30s
+```
+
+You can also set per-tenant retention via overrides:
+
+```yaml
+overrides:
+  "my-tenant":
+    compaction:
+      block_retention: 720h   # 30 days for this tenant
+```
+
+## Worker pool
+
+The worker pool controls concurrency for backend queries. Tune these values when queries are slow or the queue is backing up.
+
+```yaml
+storage:
+  trace:
+    pool:
+      # Number of parallel workers pulling jobs from the queue. Default: 30
+      max_workers: 100
+
+      # Depth of the job queue. Default: 10000
+      queue_depth: 10000
+```
+
+## Further reading
+
+- [Configuration reference](/setup/configuration) — full `storage` block reference
+- [Deploy on Kubernetes](/setup/deploy-kubernetes) — cloud storage setup for Helm deployments
